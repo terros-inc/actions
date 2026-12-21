@@ -32,6 +32,7 @@ prepare_review = load_module("prepare_review")
 extract_result = load_module("extract_result")
 prepare_prompt = load_module("prepare_prompt")
 review_rules = load_module("review_rules")
+export_snapshot = load_module("export_snapshot")
 
 
 class ResultTests(unittest.TestCase):
@@ -185,6 +186,78 @@ class ReviewRulesTests(unittest.TestCase):
         result = subprocess.run(["python3", script, "check", "../x"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("::error::Invalid review_rules_path", result.stderr)
+
+
+def add_marker_filters(repo):
+    """Configure local drivers that rewrite STORED_MARKER, like a decryption filter."""
+    for key, value in (("filter.marker.smudge", "sed s/STORED_MARKER/FILTERED_MARKER/"),
+                       ("filter.marker.clean", "cat"),
+                       ("diff.marker.textconv", "sed s/STORED_MARKER/FILTERED_MARKER/")):
+        subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="pi-review-snapshot-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        (self.repo / ".gitattributes").write_text(
+            "*.secret filter=marker diff=marker\n*.txt eol=crlf\nignored.md export-ignore\n")
+        (self.repo / "nested/deeper").mkdir(parents=True)
+        (self.repo / "nested/deeper/value.secret").write_text("STORED_MARKER\n")
+        (self.repo / "notes.txt").write_text("line one\nline two\n")
+        (self.repo / "ignored.md").write_text("still reviewed\n")
+        (self.repo / "tool.sh").write_text("#!/bin/sh\n")
+        (self.repo / "tool.sh").chmod(0o755)
+        os.symlink("nested/deeper/value.secret", self.repo / "link")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        self.commit = self.git("rev-parse", "HEAD")
+        add_marker_filters(self.repo)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=T", "-c", "user.email=t@example.com",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def export(self, destination):
+        return subprocess.run(["python3", "-I", str(ACTION_DIR / "export_snapshot.py"), self.commit, str(destination)],
+                              cwd=self.repo, capture_output=True, text=True)
+
+    def test_snapshot_holds_raw_blobs_without_filters_or_conversion(self):
+        archived = subprocess.run(["git", "-C", str(self.repo), "archive", self.commit, "nested/deeper/value.secret"],
+                                  check=True, capture_output=True).stdout
+        self.assertIn(b"FILTERED_MARKER", archived, "fixture filter must be active for this test to mean anything")
+        destination = self.root / "snapshot"
+        destination.mkdir()
+        result = self.export(destination)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((destination / "nested/deeper/value.secret").read_bytes(), b"STORED_MARKER\n")
+        self.assertEqual((destination / "notes.txt").read_bytes(), b"line one\nline two\n")
+        self.assertEqual((destination / "ignored.md").read_text(), "still reviewed\n")
+        self.assertTrue(os.access(destination / "tool.sh", os.X_OK))
+        self.assertFalse(os.access(destination / "notes.txt", os.X_OK))
+        self.assertEqual(os.readlink(destination / "link"), "nested/deeper/value.secret")
+        self.assertFalse((destination / ".git").exists())
+
+    def test_unsafe_tree_paths_are_rejected(self):
+        blob = "e" * 40
+        for paths in ([b"../escape"], [b"a/../../escape"], [b"/abs"], [b"a//b"], [b"./a"],
+                      [b".git/hooks/x"], [b"sub/.GIT/config"], [b"a", b"a"], [b"link", b"link/inner"]):
+            with self.subTest(paths=paths):
+                with self.assertRaises(export_snapshot.SnapshotError):
+                    export_snapshot.check_paths([(b"100644", blob, path) for path in paths])
+        export_snapshot.check_paths([(b"100644", blob, b"a/b"), (b"120000", blob, b"a/c"), (b"100644", blob, b".github/x")])
+
+    def test_cli_rejects_a_non_sha_commit(self):
+        destination = self.root / "snapshot"
+        destination.mkdir()
+        result = subprocess.run(["python3", "-I", str(ACTION_DIR / "export_snapshot.py"), "HEAD", str(destination)],
+                                cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(list(destination.iterdir()), [])
 
 
 class PayloadTests(unittest.TestCase):
@@ -618,7 +691,7 @@ else:
     raise SystemExit('Unexpected gh call: ' + repr(args))
 ''')
         self.stub("docker", '''#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
 if args[:2] == ['network', 'inspect']:
     print('127.0.0.1')
@@ -647,6 +720,8 @@ elif args[0] == 'run':
             if os.environ.get('LINEAR_API_KEY') and file.is_file()
         ),
     }))
+    shutil.rmtree(capture / 'workspace', ignore_errors=True)
+    shutil.copytree(snapshot, capture / 'workspace', symlinks=True)
     (capture / 'snapshot.json').write_text(json.dumps({
         'has_source': (snapshot / 'src/main.py').exists(),
         'has_git': (snapshot / '.git').exists(),
@@ -913,6 +988,45 @@ else:
                          hashlib.sha256(b"Base rule: keep {{SUBJECT}} literal.\n").hexdigest())
         self.assertEqual(json.loads((output / "usage.json").read_text())["totalTokens"], 1500)
         self.assertIn("nothing was posted", result.stdout)
+
+    def test_local_filters_never_reach_model_visible_inputs(self):
+        # An unlocked clone can decrypt files through a smudge filter or a diff
+        # textconv driver. Neither an unchanged nor a changed filtered file may
+        # show converted content to Pi, in replay or in a PR review.
+        (self.repo / ".gitattributes").write_text("*.secret filter=marker diff=marker\n")
+        (self.repo / "unchanged.secret").write_text("STORED_MARKER unchanged\n")
+        (self.repo / "changed.secret").write_text("STORED_MARKER before\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", ".gitattributes", "unchanged.secret", "changed.secret"],
+                       check=True)
+        self.commit("filtered base")
+        base = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+        (self.repo / "changed.secret").write_text("STORED_MARKER after\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "changed.secret"], check=True)
+        self.commit("filtered head")
+        head = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+        add_marker_filters(self.repo)
+        archived = subprocess.run(["git", "-C", str(self.repo), "archive", head, "unchanged.secret"],
+                                  check=True, capture_output=True).stdout
+        self.assertIn(b"FILTERED_MARKER", archived, "fixture filter must be active for this test to mean anything")
+
+        for mode, overrides in (("replay", {"REVIEW_BASE_SHA": base}), ("pull request", {})):
+            with self.subTest(mode=mode):
+                if mode == "replay":
+                    result, _ = self.replay(HEAD_SHA=head, FAKE_RESULT=self.environment["FAKE_RESULT"], **overrides)
+                else:
+                    result = self.run_launcher(HEAD_SHA=head, FAKE_HEAD=head, FAKE_BASE=base)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                workspace = self.capture / "workspace"
+                self.assertEqual((workspace / "unchanged.secret").read_text(), "STORED_MARKER unchanged\n")
+                self.assertEqual((workspace / "changed.secret").read_text(), "STORED_MARKER after\n")
+                visible = [path for path in self.capture.rglob("*") if path.is_file()
+                           and path.name not in ("gh-calls.jsonl", "post-attempts.json", "posted.json")]
+                for path in visible:
+                    self.assertNotIn(b"FILTERED_MARKER", path.read_bytes(), path)
+                if mode == "replay":
+                    diff = (self.capture / "diff.patch").read_text()
+                    self.assertIn("-STORED_MARKER before", diff)
+                    self.assertIn("+STORED_MARKER after", diff)
 
     def test_container_sees_only_pi_runtime_files_from_the_action(self):
         action = self.root / "action"

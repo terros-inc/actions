@@ -17,7 +17,7 @@ case "${REVIEW_EVAL_MODE:-}" in
   *) fail "REVIEW_EVAL_MODE must be 1 or unset." ;;
 esac
 
-review_tools=(docker git jq python3 tar)
+review_tools=(docker git jq python3)
 [[ "$eval_mode" == 1 ]] || review_tools+=(gh)
 for review_tool in "${review_tools[@]}"; do
   command -v "$review_tool" >/dev/null || fail "Required command not found: $review_tool"
@@ -80,8 +80,9 @@ gather_replay_context() {
   # Rebuild the PR as it was opened. Historical review comments, reviews, and
   # post-merge checks are withheld so they cannot reveal the expected findings.
   merge_base=$(git merge-base "$base_sha" "$HEAD_SHA") || fail "The base and head commits share no history."
-  git diff --no-color --no-ext-diff "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
-  git diff --no-ext-diff --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
+  # --no-textconv keeps local diff drivers, such as decryption, out of the diff.
+  git diff --no-color --no-ext-diff --no-textconv "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
+  git diff --no-ext-diff --no-textconv --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
   python3 -I - "$review_dir/changed-files" "$review_dir/context/pr.json" <<'PY'
 import json
 import os
@@ -155,7 +156,10 @@ elif [[ -n "$review_rules_path" ]]; then
   rules_source=base
 fi
 
-git archive "$HEAD_SHA" | tar -x -C "$review_dir/workspace"
+# Raw blobs, not git archive: local smudge filters (for example a decryption
+# filter in an unlocked clone) must never put converted content in front of Pi.
+python3 -I "$REVIEW_ACTION_PATH/export_snapshot.py" "$HEAD_SHA" "$review_dir/workspace" \
+  || fail "Could not export the committed source snapshot."
 REVIEW_RULES_PATH="${review_rules_path:-REVIEW.md}" \
   python3 "$REVIEW_ACTION_PATH/prepare_prompt.py" "$review_dir/context/prompt.md" "$rules_file"
 

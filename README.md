@@ -12,10 +12,12 @@ CI (`.github/workflows/ci.yml`) runs each action's tests; its `CI complete` job 
 
 The caller checks out the PR head. The action installs Pi in a Docker image,
 collects PR evidence with `gh`, and runs Pi against a read-only snapshot of the
-head commit. Pi returns a structured review; the host validates it, posts each
-inline finding separately with `gh api`, then submits the final summary and
-verdict. Failed inline posts are recorded and included in the summary without
-an automatic retry. The host checks the PR head before and after the review.
+head commit. The snapshot holds the committed blobs as Git stores them, so local
+smudge filters (such as a decryption filter in an unlocked clone) never apply.
+Pi returns a structured review; the host validates it, posts each inline
+finding separately with `gh api`, then submits the final summary and verdict.
+Failed inline posts are recorded and included in the summary without an
+automatic retry. The host checks the PR head before and after the review.
 CI results are optional review context. If CI status cannot be read, the action
 records that context is unavailable and continues posting findings and the final
 review. Checks do not have to pass before approving. Repository-required checks
@@ -192,9 +194,9 @@ python3 pi-code-review/eval_review.py compare runs/baseline runs/candidate
 `run` replays each case `--runs` times for every `--model` and `--thinking`
 pair through `review.sh`'s offline mode (`REVIEW_EVAL_MODE=1`). That mode runs
 the same prompt, container, proxy, and result validation as a PR review. It
-builds the PR from local git history, leaves out historical review comments,
-reviews, and CI results, and drops the GitHub and Linear keys. It writes each
-validated review to disk. Each pair gets its own directory with the reviews,
+builds the PR from local git history without local filters or diff text
+conversion, leaves out historical review comments, reviews, and CI results,
+and drops the GitHub and Linear keys. It writes each validated review to disk. Each pair gets its own directory with the reviews,
 the model and thinking level, the SHA-256 of the prompt and the `REVIEW.md` used,
 each review's duration, and Pi's token usage. By default each case uses the
 `REVIEW.md` on its base commit, as in production. Use `--review-md FILE` to test
