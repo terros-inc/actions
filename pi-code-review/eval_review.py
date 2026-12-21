@@ -1164,6 +1164,7 @@ def parser():
 
 
 def main(argv=None):
+    os.umask(0o077)
     args = parser().parse_args(argv)
     handlers = {"run": command_run, "score": command_score, "compare": command_compare,
                 "import-claude": command_import_claude}

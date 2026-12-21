@@ -82,7 +82,7 @@ gather_replay_context() {
   merge_base=$(git merge-base "$base_sha" "$HEAD_SHA") || fail "The base and head commits share no history."
   git diff --no-color --no-ext-diff "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
   git diff --no-ext-diff --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
-  python3 - "$review_dir/changed-files" "$review_dir/context/pr.json" <<'PY'
+  python3 -I - "$review_dir/changed-files" "$review_dir/context/pr.json" <<'PY'
 import json
 import os
 import sys
@@ -163,7 +163,7 @@ REVIEW_RULES_PATH="${review_rules_path:-REVIEW.md}" \
 # gets an ephemeral local proxy token and has no GitHub or provider credential.
 bridge_ip=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
 [[ -n "$bridge_ip" ]] || fail "Could not find the Docker bridge gateway."
-proxy_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+proxy_token=$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')
 ready_file="$review_dir/proxy-port"
 python3 "$REVIEW_ACTION_PATH/model_proxy.py" \
   --bind "$bridge_ip" --ready "$ready_file" --model "$openrouter_model" --token "$proxy_token" \
@@ -180,7 +180,7 @@ proxy_port=$(<"$ready_file")
 [[ "$proxy_port" =~ ^[1-9][0-9]*$ ]] || fail "Invalid model proxy port."
 
 PROXY_URL="http://$bridge_ip:$proxy_port/v1" PROXY_TOKEN="$proxy_token" \
-  OPENROUTER_MODEL="$openrouter_model" python3 - "$review_dir/context/models.json" <<'PY'
+  OPENROUTER_MODEL="$openrouter_model" python3 -I - "$review_dir/context/models.json" <<'PY'
 import json
 import os
 import sys
@@ -201,7 +201,7 @@ PY
 
 if [[ -n "${LINEAR_API_KEY:-}" ]]; then
   LINEAR_READ_URL="http://$bridge_ip:$proxy_port" \
-    python3 - "$review_dir/context/linear.json" <<'PY'
+    python3 -I - "$review_dir/context/linear.json" <<'PY'
 import json
 import os
 import sys
@@ -243,7 +243,7 @@ if ! python3 "$REVIEW_ACTION_PATH/extract_result.py" \
   "$review_dir/events.jsonl" "$review_dir/pi.stderr" "$pi_status" "$review_dir/result.json"; then
   # Only allowlisted proxy metadata is logged; upstream bodies and Pi's raw
   # stderr can contain secrets and must never be copied into the job log.
-  python3 - "$review_dir/proxy.log" <<'PY'
+  python3 -I - "$review_dir/proxy.log" <<'PY'
 import re
 import sys
 
@@ -266,7 +266,7 @@ if [[ "$eval_mode" == 1 ]]; then
   cp "$review_dir/context/prompt.md" "$REVIEW_OUTPUT_DIR/prompt.md"
   python3 "$REVIEW_ACTION_PATH/extract_result.py" --usage "$review_dir/events.jsonl" "$REVIEW_OUTPUT_DIR/usage.json"
   RULES_SOURCE=$rules_source MERGE_BASE=$merge_base BASE_SHA=$base_sha \
-    python3 - "$review_dir/context/prompt.md" "$rules_file" "$REVIEW_OUTPUT_DIR/meta.json" "$REVIEW_ACTION_PATH/prompt.md" <<'PY'
+    python3 -I - "$review_dir/context/prompt.md" "$rules_file" "$REVIEW_OUTPUT_DIR/meta.json" "$REVIEW_ACTION_PATH/prompt.md" <<'PY'
 import hashlib
 import json
 import os
