@@ -7,16 +7,37 @@ fail() {
   exit 1
 }
 
-for review_tool in docker gh git jq python3 tar; do
+# Offline replay (REVIEW_EVAL_MODE=1) reviews a historical PR from local git
+# history for evaluation. It runs the same prompt, container, proxy, and
+# validation steps, writes the validated review to REVIEW_OUTPUT_DIR, and never
+# calls GitHub: no gh command runs and the GitHub and Linear keys are dropped.
+case "${REVIEW_EVAL_MODE:-}" in
+  "") eval_mode=0 ;;
+  1) eval_mode=1 ;;
+  *) fail "REVIEW_EVAL_MODE must be 1 or unset." ;;
+esac
+
+review_tools=(docker git jq python3 tar)
+[[ "$eval_mode" == 1 ]] || review_tools+=(gh)
+for review_tool in "${review_tools[@]}"; do
   command -v "$review_tool" >/dev/null || fail "Required command not found: $review_tool"
 done
 
-[[ -n "${GH_TOKEN:-}" ]] || fail "github_token is required."
+if [[ "$eval_mode" == 1 ]]; then
+  unset GH_TOKEN GITHUB_TOKEN LINEAR_API_KEY
+  [[ -n "${REVIEW_OUTPUT_DIR:-}" && -d "$REVIEW_OUTPUT_DIR" ]] || fail "REVIEW_OUTPUT_DIR must be an existing directory in offline replay."
+  [[ "${REVIEW_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "REVIEW_BASE_SHA must be a full commit SHA in offline replay."
+  [[ -z "${PR_NUMBER:-}" || "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || fail "pr_number must be a positive pull request number."
+  REVIEW_REPOSITORY=${REVIEW_REPOSITORY:-local/replay}
+else
+  [[ -z "${REVIEW_RULES_FILE:-}" ]] || fail "REVIEW_RULES_FILE is only supported in offline replay."
+  [[ -n "${GH_TOKEN:-}" ]] || fail "github_token is required."
+  [[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]] || fail "pr_number must be a positive pull request number."
+fi
 [[ -n "${OPENROUTER_API_KEY:-}" ]] || fail "OPENROUTER_API_KEY must be provided from a GitHub secret."
 [[ "${PI_MODEL:-}" == openrouter/* ]] || fail "model must use the openrouter/model format."
 openrouter_model=${PI_MODEL#openrouter/}
 [[ -n "$openrouter_model" ]] || fail "An OpenRouter model ID is required."
-[[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]] || fail "pr_number must be a positive pull request number."
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "head_sha must be a full commit SHA."
 [[ "${REVIEW_REPOSITORY:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "Invalid GitHub repository."
 [[ -n "${REVIEW_ACTION_PATH:-}" && -n "${PI_REVIEW_IMAGE:-}" ]] || fail "The action path and image are required."
@@ -27,7 +48,19 @@ case "${PI_THINKING:-}" in
   *) fail "Invalid thinking level." ;;
 esac
 
-[[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || fail "Check out head_sha before running Pi Code Review."
+# An unset path uses the default REVIEW.md; an explicitly blank one disables
+# repository review rules.
+review_rules_path=${REVIEW_RULES_PATH-REVIEW.md}
+if [[ -n "$review_rules_path" ]]; then
+  python3 "$REVIEW_ACTION_PATH/review_rules.py" check "$review_rules_path" || fail "Invalid review_rules_path."
+fi
+
+if [[ "$eval_mode" == 1 ]]; then
+  git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null || fail "head_sha is not in the local clone."
+  git cat-file -e "$REVIEW_BASE_SHA^{commit}" 2>/dev/null || fail "REVIEW_BASE_SHA is not in the local clone."
+else
+  [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || fail "Check out head_sha before running Pi Code Review."
+fi
 
 review_dir=$(mktemp -d "$RUNNER_TEMP/pi-code-review.XXXXXX")
 proxy_pid=
@@ -42,32 +75,88 @@ trap cleanup EXIT
 
 mkdir -p "$review_dir/context" "$review_dir/workspace"
 
-# The host gathers GitHub evidence while authenticated. Pi only reads these
-# files and a fresh snapshot of committed source, never the runner checkout.
-gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" \
-  --json title,body,baseRefName,baseRefOid,headRefOid,files,isDraft,state \
-  > "$review_dir/context/pr.json"
-[[ "$(jq -r '.state' "$review_dir/context/pr.json")" == "OPEN" ]] || fail "The pull request is no longer open."
-[[ "$(jq -r '.headRefOid' "$review_dir/context/pr.json")" == "$HEAD_SHA" ]] || fail "The pull request head changed; rerun the review."
+gather_replay_context() {
+  # Rebuild the PR as it was opened. Historical review comments, reviews, and
+  # post-merge checks are withheld so they cannot reveal the expected findings.
+  merge_base=$(git merge-base "$base_sha" "$HEAD_SHA") || fail "The base and head commits share no history."
+  git diff --no-color --no-ext-diff "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
+  git diff --no-ext-diff --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
+  python3 - "$review_dir/changed-files" "$review_dir/context/pr.json" <<'PY'
+import json
+import os
+import sys
 
-gh pr diff "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" > "$review_dir/context/diff.patch"
-gh api --paginate "repos/$REVIEW_REPOSITORY/pulls/$PR_NUMBER/comments" \
-  --jq '.[] | {path, line, body, commit_id, user: .user.login}' \
-  > "$review_dir/context/comments.jsonl"
-gh api --paginate "repos/$REVIEW_REPOSITORY/pulls/$PR_NUMBER/reviews" \
-  --jq '.[] | {state, body, commit_id, user: .user.login}' \
-  > "$review_dir/context/reviews.jsonl"
+with open(sys.argv[1], "rb") as names:
+    paths = [name.decode("utf-8", "surrogateescape") for name in names.read().split(b"\0") if name]
+pr = {
+    "title": os.environ.get("REVIEW_EVAL_TITLE", ""),
+    "body": os.environ.get("REVIEW_EVAL_BODY", ""),
+    "baseRefName": os.environ.get("REVIEW_EVAL_BASE_REF", ""),
+    "baseRefOid": os.environ["REVIEW_BASE_SHA"],
+    "headRefOid": os.environ["HEAD_SHA"],
+    "files": [{"path": path} for path in paths],
+    "isDraft": False,
+    "state": "OFFLINE_REPLAY",
+}
+with open(sys.argv[2], "w", encoding="utf-8") as output:
+    json.dump(pr, output)
+PY
+  : > "$review_dir/context/comments.jsonl"
+  : > "$review_dir/context/reviews.jsonl"
+  printf 'CI context is not available in this review; continue from the other evidence.\n' > "$review_dir/context/checks.txt"
+}
 
-if gh pr checks "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" > "$review_dir/context/checks.txt" 2>&1; then
-  printf '\nChecks command exit status: 0\n' >> "$review_dir/context/checks.txt"
+gather_pr_context() {
+  # The host gathers GitHub evidence while authenticated. Pi only reads these
+  # files and a fresh snapshot of committed source, never the runner checkout.
+  gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" \
+    --json title,body,baseRefName,baseRefOid,headRefOid,files,isDraft,state \
+    > "$review_dir/context/pr.json"
+  [[ "$(jq -r '.state' "$review_dir/context/pr.json")" == "OPEN" ]] || fail "The pull request is no longer open."
+  [[ "$(jq -r '.headRefOid' "$review_dir/context/pr.json")" == "$HEAD_SHA" ]] || fail "The pull request head changed; rerun the review."
+
+  gh pr diff "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" > "$review_dir/context/diff.patch"
+  gh api --paginate "repos/$REVIEW_REPOSITORY/pulls/$PR_NUMBER/comments" \
+    --jq '.[] | {path, line, body, commit_id, user: .user.login}' \
+    > "$review_dir/context/comments.jsonl"
+  gh api --paginate "repos/$REVIEW_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+    --jq '.[] | {state, body, commit_id, user: .user.login}' \
+    > "$review_dir/context/reviews.jsonl"
+
+  if gh pr checks "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" > "$review_dir/context/checks.txt" 2>&1; then
+    printf '\nChecks command exit status: 0\n' >> "$review_dir/context/checks.txt"
+  else
+    checks_status=$?
+    printf '\nChecks command exit status: %s\n' "$checks_status" >> "$review_dir/context/checks.txt"
+    printf 'CI context is unavailable or incomplete; continuing the review with the available evidence.\n' >> "$review_dir/context/checks.txt"
+  fi
+}
+
+if [[ "$eval_mode" == 1 ]]; then
+  base_sha=$REVIEW_BASE_SHA
+  gather_replay_context
 else
-  checks_status=$?
-  printf '\nChecks command exit status: %s\n' "$checks_status" >> "$review_dir/context/checks.txt"
-  printf 'CI context is unavailable or incomplete; continuing the review with the available evidence.\n' >> "$review_dir/context/checks.txt"
+  gather_pr_context
+  base_sha=$(jq -r '.baseRefOid // ""' "$review_dir/context/pr.json")
+fi
+
+# Review rules are trusted repository configuration, so they come from the PR
+# base commit and never from the PR head or the runner checkout. Only an
+# offline replay may substitute an operator-supplied candidate file.
+rules_file="$review_dir/review-rules.md"
+: > "$rules_file"
+rules_source=none
+if [[ "$eval_mode" == 1 && -n "${REVIEW_RULES_FILE:-}" ]]; then
+  python3 "$REVIEW_ACTION_PATH/review_rules.py" file "$REVIEW_RULES_FILE" "$rules_file" || fail "Could not load REVIEW_RULES_FILE."
+  rules_source=file
+elif [[ -n "$review_rules_path" ]]; then
+  python3 "$REVIEW_ACTION_PATH/review_rules.py" base "$base_sha" "$review_rules_path" "$rules_file" || fail "Could not load review rules."
+  rules_source=base
 fi
 
 git archive "$HEAD_SHA" | tar -x -C "$review_dir/workspace"
-python3 "$REVIEW_ACTION_PATH/prepare_prompt.py" "$review_dir/context/prompt.md"
+REVIEW_RULES_PATH="${review_rules_path:-REVIEW.md}" \
+  python3 "$REVIEW_ACTION_PATH/prepare_prompt.py" "$review_dir/context/prompt.md" "$rules_file"
 
 # Only the fixed OpenRouter upstream receives the provider key. The container
 # gets an ephemeral local proxy token and has no GitHub or provider credential.
@@ -122,7 +211,11 @@ PY
 fi
 
 {
-  printf 'Review pull request #%s in %s at commit %s.\n' "$PR_NUMBER" "$REVIEW_REPOSITORY" "$HEAD_SHA"
+  if [[ -n "${PR_NUMBER:-}" ]]; then
+    printf 'Review pull request #%s in %s at commit %s.\n' "$PR_NUMBER" "$REVIEW_REPOSITORY" "$HEAD_SHA"
+  else
+    printf 'Review the pull request in %s at commit %s.\n' "$REVIEW_REPOSITORY" "$HEAD_SHA"
+  fi
   printf 'The PR evidence is in /review/context and the committed source is in /workspace.\n'
   if [[ -n "${REVIEW_PROMPT:-}" ]]; then
     printf '\nAdditional review guidance:\n%s\n' "$REVIEW_PROMPT"
@@ -166,6 +259,39 @@ fi
 python3 "$REVIEW_ACTION_PATH/prepare_review.py" \
   "$review_dir/result.json" "$review_dir/context/pr.json" \
   "$HEAD_SHA" "$review_dir/payload.json"
+
+if [[ "$eval_mode" == 1 ]]; then
+  cp "$review_dir/payload.json" "$REVIEW_OUTPUT_DIR/review.json"
+  cp "$review_dir/context/prompt.md" "$REVIEW_OUTPUT_DIR/prompt.md"
+  python3 "$REVIEW_ACTION_PATH/extract_result.py" --usage "$review_dir/events.jsonl" "$REVIEW_OUTPUT_DIR/usage.json"
+  RULES_SOURCE=$rules_source MERGE_BASE=$merge_base BASE_SHA=$base_sha \
+    python3 - "$review_dir/context/prompt.md" "$rules_file" "$REVIEW_OUTPUT_DIR/meta.json" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+def digest(path):
+    with open(path, "rb") as source:
+        return hashlib.sha256(source.read()).hexdigest()
+
+rules_present = os.path.getsize(sys.argv[2]) > 0
+meta = {
+    "model": os.environ["PI_MODEL"],
+    "thinking": os.environ["PI_THINKING"],
+    "base_sha": os.environ["BASE_SHA"],
+    "merge_base": os.environ["MERGE_BASE"],
+    "head_sha": os.environ["HEAD_SHA"],
+    "prompt_sha256": digest(sys.argv[1]),
+    "review_rules_source": os.environ["RULES_SOURCE"] if rules_present else "none",
+    "review_rules_sha256": digest(sys.argv[2]) if rules_present else None,
+}
+with open(sys.argv[3], "w", encoding="utf-8") as output:
+    json.dump(meta, output)
+PY
+  printf 'Offline replay: wrote the validated review to %s; nothing was posted.\n' "$REVIEW_OUTPUT_DIR/review.json"
+  exit 0
+fi
 
 current_pr=$(gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" --json state,headRefOid)
 [[ "$(jq -r '.state' <<< "$current_pr")" == "OPEN" ]] || fail "The pull request closed during review."

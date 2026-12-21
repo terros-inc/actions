@@ -38,7 +38,54 @@ def extract(events):
     return text
 
 
+USAGE_FIELDS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
+
+
+def usage(events):
+    """Sum Pi's per-message token usage from the final agent_end event.
+
+    Returns only numeric counters, never model text, so the summary is safe to
+    store beside offline eval results. Missing usage yields an empty summary.
+    """
+    final = None
+    for line in events:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "agent_end":
+            final = event
+    messages = final.get("messages") if isinstance(final, dict) else None
+    totals = {}
+    turns = 0
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        turns += 1
+        counters = message.get("usage")
+        if not isinstance(counters, dict):
+            continue
+        for field in USAGE_FIELDS:
+            value = counters.get(field)
+            if type(value) in (int, float) and value >= 0:
+                totals[field] = totals.get(field, 0) + value
+        cost = counters.get("cost")
+        if isinstance(cost, dict) and type(cost.get("total")) in (int, float) and cost["total"] >= 0:
+            totals["cost"] = totals.get("cost", 0) + cost["total"]
+    if turns:
+        totals["assistantTurns"] = turns
+    return totals
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--usage":
+        try:
+            with open(sys.argv[2], encoding="utf-8", errors="replace") as events:
+                summary = usage(events)
+        except OSError:
+            summary = {}
+        Path(sys.argv[3]).write_text(json.dumps(summary), encoding="utf-8")
+        return
     events_path, stderr_path, status, output_path = sys.argv[1:]
     print(f"Pi process exit status={int(status)}; stderr bytes={Path(stderr_path).stat().st_size} "
           "(raw stderr withheld because it may contain upstream payloads)", file=sys.stderr)
