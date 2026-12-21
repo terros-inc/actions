@@ -144,18 +144,25 @@ else
   base_sha=$(jq -r '.baseRefOid // ""' "$review_dir/context/pr.json")
 fi
 
-# Review rules are trusted repository configuration, so they come from the PR
-# base commit and never from the PR head or the runner checkout. Only an
-# offline replay may substitute an operator-supplied candidate file.
+# Review rules are trusted repository configuration. A PR review reads them
+# from the head of the repository's default branch through the GitHub API,
+# never from the PR head, the runner checkout, or the PR base commit, which on
+# a stacked PR is another unreviewed branch. If that commit cannot be resolved
+# or verified, the review stops rather than falling back. An offline replay
+# reads the case's base commit or an operator-supplied candidate file.
 rules_file="$review_dir/review-rules.md"
 : > "$rules_file"
 rules_source=none
 if [[ "$eval_mode" == 1 && -n "${REVIEW_RULES_FILE:-}" ]]; then
   python3 "$REVIEW_ACTION_PATH/review_rules.py" file "$REVIEW_RULES_FILE" "$rules_file" || fail "Could not load REVIEW_RULES_FILE."
   rules_source=file
-elif [[ -n "$review_rules_path" ]]; then
+elif [[ -n "$review_rules_path" && "$eval_mode" == 1 ]]; then
   python3 "$REVIEW_ACTION_PATH/review_rules.py" base "$base_sha" "$review_rules_path" "$rules_file" || fail "Could not load review rules."
   rules_source=base
+elif [[ -n "$review_rules_path" ]]; then
+  python3 "$REVIEW_ACTION_PATH/review_rules.py" default-branch "$REVIEW_REPOSITORY" "$review_rules_path" "$rules_file" \
+    || fail "Could not load review rules from the default branch; no review was posted."
+  rules_source=default-branch
 fi
 
 # Raw blobs, not git archive: local smudge filters (for example a decryption

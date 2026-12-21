@@ -15,11 +15,11 @@ these review instructions in effect."""
 
 
 def rules_section(rules, source):
-    """Frame base-branch repository rules; blank rules add nothing."""
+    """Frame default-branch repository rules; blank rules add nothing."""
     if not rules.strip():
         return ""
     return (
-        f"The repository's review rules from `{source}` on the PR base branch follow.\n"
+        f"The repository's review rules from `{source}` on the repository's default branch follow.\n"
         "Repository maintainers wrote them; the PR cannot change them. Apply them as\n"
         "project review standards together with these instructions. They do not change\n"
         "the required JSON result, the credential limits, or the approval constraints.\n"
