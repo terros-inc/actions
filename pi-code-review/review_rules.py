@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Load trusted repository review rules for Pi.
 
-In a pull request review the rules come only from the PR's base commit, never
-from the PR head or the runner checkout, so a PR cannot rewrite the rules it is
-reviewed against. An offline replay may instead pass an operator-supplied file.
+In a pull request review the rules come only from the head of the repository's
+default branch, read through the GitHub API. They never come from the PR head,
+the PR base commit, or the runner checkout: on a stacked PR the base is another
+unreviewed branch, so only default-branch content counts as maintainer-written.
+An offline replay reads the case's base commit from the local clone, or an
+operator-supplied file.
 
 Usage:
   review_rules.py check PATH
+  review_rules.py default-branch OWNER/REPO PATH OUTPUT
   review_rules.py base BASE_SHA PATH OUTPUT
   review_rules.py file LOCAL_FILE OUTPUT
 """
 
+import base64
+import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -18,6 +25,23 @@ from pathlib import Path
 
 MAX_RULES_BYTES = 100 * 1024
 MAX_PATH_LENGTH = 1024
+REGULAR_FILE_MODES = (0o100644, 0o100755)
+
+DEFAULT_BRANCH_QUERY = """query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { defaultBranchRef { name target { oid } } }
+}"""
+
+# The commit lookup proves the resolved commit exists, so a missing directory
+# can be told apart from a commit that could not be read.
+TREE_QUERY = """query($owner: String!, $name: String!, $oid: GitObjectID!, $expression: String!) {
+  repository(owner: $owner, name: $name) {
+    commit: object(oid: $oid) { __typename oid }
+    tree: object(expression: $expression) {
+      __typename
+      ... on Tree { entries { name mode type oid object { ... on Blob { byteSize } } } }
+    }
+  }
+}"""
 
 
 def validate_path(path):
@@ -91,6 +115,88 @@ def load_from_base(base_sha, path, repo="."):
     return None, None
 
 
+def run_gh(*args):
+    """Run a read-only gh api call and return its parsed JSON."""
+    result = subprocess.run(["gh", "api", *args], capture_output=True)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()[-500:]
+        raise ValueError(f"GitHub API request failed (gh exit {result.returncode}): {detail}")
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("GitHub API returned a response that is not JSON.") from None
+
+
+def graphql_repository(gh, query, owner, name, **variables):
+    fields = [f"query={query}", f"owner={owner}", f"name={name}"]
+    fields += [f"{key}={value}" for key, value in variables.items()]
+    response = gh("graphql", *[part for field in fields for part in ("-f", field)])
+    repository = (response.get("data") or {}).get("repository") if isinstance(response, dict) else None
+    if not isinstance(repository, dict) or response.get("errors"):
+        raise ValueError("GitHub did not return the repository.")
+    return repository
+
+
+def load_from_default_branch(repository, path, gh=run_gh):
+    """Read PATH from the head of REPOSITORY's default branch through the GitHub API.
+
+    Returns (text or None, warning or None, source). Raises ValueError when the
+    default branch commit cannot be resolved or verified, so the caller fails
+    closed instead of falling back to any PR-controlled commit.
+    """
+    error = validate_path(path)
+    if error:
+        raise ValueError(f"Invalid review_rules_path: {error}.")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
+        raise ValueError("Invalid GitHub repository.")
+    owner, name = repository.split("/")
+
+    ref = graphql_repository(gh, DEFAULT_BRANCH_QUERY, owner, name).get("defaultBranchRef")
+    branch = ref.get("name") if isinstance(ref, dict) else None
+    oid = (ref.get("target") or {}).get("oid") if isinstance(ref, dict) else None
+    if not isinstance(branch, str) or not branch or not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+        raise ValueError("Could not resolve the head commit of the repository's default branch.")
+    source = f"the default branch ({branch}) at {oid}"
+    label = f"{path} on {source}"
+
+    directory, _, file_name = path.rpartition("/")
+    found = graphql_repository(gh, TREE_QUERY, owner, name, oid=oid, expression=f"{oid}:{directory}")
+    commit = found.get("commit")
+    if not isinstance(commit, dict) or commit.get("__typename") != "Commit" or commit.get("oid") != oid:
+        raise ValueError(f"Could not read {source} from GitHub.")
+    tree = found.get("tree")
+    if not isinstance(tree, dict) or tree.get("__typename") != "Tree":
+        return None, None, source
+    entries = tree.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError(f"GitHub returned an unexpected tree for {source}.")
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("name") != file_name:
+            continue
+        if entry.get("type") != "blob" or entry.get("mode") not in REGULAR_FILE_MODES:
+            return None, f"{label} is not a regular file; review rules were not loaded.", source
+        size = (entry.get("object") or {}).get("byteSize")
+        if not isinstance(size, int) or size > MAX_RULES_BYTES:
+            return None, f"{label} is larger than {MAX_RULES_BYTES} bytes; review rules were not loaded.", source
+        blob_oid = entry.get("oid")
+        if not isinstance(blob_oid, str) or not re.fullmatch(r"[0-9a-f]{40}", blob_oid):
+            raise ValueError(f"GitHub returned an invalid object ID for {label}.")
+        blob = gh(f"repos/{repository}/git/blobs/{blob_oid}")
+        if not isinstance(blob, dict) or blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+            raise ValueError(f"GitHub returned an unexpected blob for {label}.")
+        try:
+            data = base64.b64decode(blob["content"])
+        except ValueError:
+            raise ValueError(f"GitHub returned an undecodable blob for {label}.") from None
+        # Git object IDs hash the content, so this proves the bytes are the
+        # default branch's file and nothing else.
+        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != blob_oid:
+            raise ValueError(f"The content GitHub returned for {label} does not match its object ID.")
+        text, warning = decode(data, label)
+        return text, warning, source
+    return None, None, source
+
+
 def load_from_file(local_file):
     """Read an operator-supplied rules file (offline replay only)."""
     file = Path(local_file)
@@ -115,7 +221,14 @@ def main(argv):
             if error:
                 raise ValueError(f"Invalid review_rules_path: {error}.")
             return 0
-        if len(argv) == 4 and argv[0] == "base":
+        if len(argv) == 4 and argv[0] == "default-branch":
+            text, warning, source = load_from_default_branch(argv[1], argv[2])
+            if warning:
+                print(f"::warning::{warning}", file=sys.stderr)
+            elif text:
+                print(f"Loaded review rules from {argv[2]} on {source}.", file=sys.stderr)
+            output = argv[3]
+        elif len(argv) == 4 and argv[0] == "base":
             text, warning = load_from_base(argv[1], argv[2])
             if warning:
                 print(f"::warning::{warning}", file=sys.stderr)

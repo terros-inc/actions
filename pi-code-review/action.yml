@@ -10,7 +10,7 @@ inputs:
     required: true
 
   github_token:
-    description: "Token with pull requests write permission. Checks and statuses read permissions are optional for CI context. Use a GitHub App token or PAT when GITHUB_TOKEN reviews are restricted."
+    description: "Token with pull requests write permission, plus contents read permission to load review rules from the default branch. Checks and statuses read permissions are optional for CI context. Use a GitHub App token or PAT when GITHUB_TOKEN reviews are restricted."
     required: false
     default: ${{ github.token }}
 
@@ -48,7 +48,7 @@ inputs:
     required: false
 
   review_rules_path:
-    description: "Repository review rules file, read only from the PR base commit and never from the PR head. Relative to the repository root; blank disables it. A missing file is skipped. The checkout needs the base commit (fetch-depth: 0)."
+    description: "Repository review rules file, read through the GitHub API only from the head of the repository's default branch, never from the PR head or the PR base commit, so a stacked PR's unreviewed parent branch cannot change the rules. Relative to the repository root; blank disables it. A missing file is skipped. If the default branch commit cannot be resolved or verified, the review fails without posting."
     required: false
     default: "REVIEW.md"
 

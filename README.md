@@ -95,18 +95,23 @@ privileged events such as `pull_request_target`, keep them in the default-branch
 workflow. Do not populate them from PR descriptions, comments, or files checked
 out from the PR head. Repository files remain review evidence.
 
-The action loads repository review rules from `REVIEW.md` on the PR's **base
-commit** (`baseRefOid`) and adds them to Pi's instructions as trusted project
-review standards, alongside the built-in focus or `review_guidance` and the
-`prompt` input. It never reads the rules from the PR head or the runner
-checkout, so a PR cannot change the rules it is reviewed against: an edit to
-`REVIEW.md` applies to reviews of later PRs once it merges. Set
-`review_rules_path` to read another repository-relative file. A blank value
-disables the rules. Absolute paths, `..` segments, and control characters are
-rejected. A missing file is skipped. A file over 100 KiB, a file that is not
-UTF-8 text, or a base commit missing from the clone is skipped with a warning.
-Check out with `fetch-depth: 0`, as above, so the base commit is available.
-Template-like text such as `{{...}}` in the file stays literal.
+The action loads repository review rules from `REVIEW.md` at the head of the
+repository's **default branch** and adds them to Pi's instructions as trusted
+project review standards, alongside the built-in focus or `review_guidance` and
+the `prompt` input. It resolves the default branch commit and reads the file
+through the GitHub API with `github_token`, and checks the content against its
+Git object ID. It never reads the rules from the PR head, the runner checkout,
+or the PR's base commit (`baseRefOid`). On a stacked PR the base is another
+unreviewed branch, so only default-branch content counts as maintainer-written:
+a PR cannot change the rules it is reviewed against, and an edit to `REVIEW.md`
+applies to reviews once it merges into the default branch. If the default
+branch commit cannot be resolved or read, the review fails without posting
+rather than falling back to another commit. Set `review_rules_path` to read
+another repository-relative file. A blank value disables the rules and the
+lookup. Absolute paths, `..` segments, and control characters are rejected. A
+missing file is skipped. A file over 100 KiB, a file that is not UTF-8 text, or
+a path that is not a regular file is skipped with a warning. Template-like text
+such as `{{...}}` in the file stays literal.
 
 ```yaml
 with:
@@ -129,7 +134,8 @@ sizes and the timeout. The Linear key never enters the container or its mounts.
 
 `github_token` defaults to the workflow token. The repository must allow GitHub
 Actions to create and approve pull requests, and the token needs
-`pull-requests: write`. Supply a GitHub App token or PAT through `github_token`
+`pull-requests: write`, plus `contents: read` to load review rules from the
+default branch. Supply a GitHub App token or PAT through `github_token`
 when repository policy requires a different reviewer identity. Fork PR workflows
 typically lack secrets and write permissions, so the example skips them. For
 events without a pull request payload, pass `pr_number` and `head_sha` explicitly.
@@ -199,7 +205,8 @@ conversion, leaves out historical review comments, reviews, and CI results,
 and drops the GitHub and Linear keys. It writes each validated review to disk. Each pair gets its own directory with the reviews,
 the model and thinking level, the SHA-256 of the prompt and the `REVIEW.md` used,
 each review's duration, and Pi's token usage. By default each case uses the
-`REVIEW.md` on its base commit, as in production. Use `--review-md FILE` to test
+`REVIEW.md` on its base commit, which stands in for the default branch that a PR
+review reads. Use `--review-md FILE` to test
 a candidate file on every case, or `--no-review-md` to run without one.
 The candidate file is copied into the run directory once, so editing it during
 a run does not change the rules. `--review-guidance` and `--prompt` replay those
