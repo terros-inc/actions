@@ -47,6 +47,11 @@ inputs:
     description: "Additional review guidance appended to the selected review instructions"
     required: false
 
+  review_rules_path:
+    description: "Repository review rules file, read only from the PR base commit and never from the PR head. Relative to the repository root; blank disables it. A missing file is skipped. The checkout needs the base commit (fetch-depth: 0)."
+    required: false
+    default: "REVIEW.md"
+
 runs:
   using: "composite"
   steps:
@@ -72,5 +77,6 @@ runs:
         REVIEW_REPOSITORY: ${{ github.repository }}
         REVIEW_GUIDANCE: ${{ inputs.review_guidance }}
         REVIEW_PROMPT: ${{ inputs.prompt }}
+        REVIEW_RULES_PATH: ${{ inputs.review_rules_path }}
         REVIEW_ACTION_PATH: ${{ github.action_path }}
       run: bash "$REVIEW_ACTION_PATH/review.sh"

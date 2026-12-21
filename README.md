@@ -12,10 +12,12 @@ CI (`.github/workflows/ci.yml`) runs each action's tests; its `CI complete` job 
 
 The caller checks out the PR head. The action installs Pi in a Docker image,
 collects PR evidence with `gh`, and runs Pi against a read-only snapshot of the
-head commit. Pi returns a structured review; the host validates it, posts each
-inline finding separately with `gh api`, then submits the final summary and
-verdict. Failed inline posts are recorded and included in the summary without
-an automatic retry. The host checks the PR head before and after the review.
+head commit. The snapshot holds the committed blobs as Git stores them, so local
+smudge filters (such as a decryption filter in an unlocked clone) never apply.
+Pi returns a structured review; the host validates it, posts each inline
+finding separately with `gh api`, then submits the final summary and verdict.
+Failed inline posts are recorded and included in the summary without an
+automatic retry. The host checks the PR head before and after the review.
 CI results are optional review context. If CI status cannot be read, the action
 records that context is unavailable and continues posting findings and the final
 review. Checks do not have to pass before approving. Repository-required checks
@@ -93,6 +95,25 @@ privileged events such as `pull_request_target`, keep them in the default-branch
 workflow. Do not populate them from PR descriptions, comments, or files checked
 out from the PR head. Repository files remain review evidence.
 
+The action loads repository review rules from `REVIEW.md` on the PR's **base
+commit** (`baseRefOid`) and adds them to Pi's instructions as trusted project
+review standards, alongside the built-in focus or `review_guidance` and the
+`prompt` input. It never reads the rules from the PR head or the runner
+checkout, so a PR cannot change the rules it is reviewed against: an edit to
+`REVIEW.md` applies to reviews of later PRs once it merges. Set
+`review_rules_path` to read another repository-relative file. A blank value
+disables the rules. Absolute paths, `..` segments, and control characters are
+rejected. A missing file is skipped. A file over 100 KiB, a file that is not
+UTF-8 text, or a base commit missing from the clone is skipped with a warning.
+Check out with `fetch-depth: 0`, as above, so the base commit is available.
+Template-like text such as `{{...}}` in the file stays literal.
+
+```yaml
+with:
+  model: openrouter/anthropic/claude-sonnet-4.6
+  review_rules_path: docs/REVIEW.md # default: REVIEW.md
+```
+
 For optional Linear context, create a personal Linear API key with only the
 `Read` permission and limit it to the teams needed for reviews. Store it as a
 GitHub repository or organization secret named `LINEAR_API_KEY`, then pass it
@@ -128,6 +149,79 @@ Linear setup: [API key permissions](https://linear.app/docs/api-and-webhooks),
 [private-team access](https://linear.app/docs/private-teams). See Linear's
 [semantic search schema](https://github.com/linear/linear/blob/master/packages/sdk/src/schema.graphql)
 for query fields and result types.
+
+### Offline evals
+
+[`eval_review.py`](pi-code-review/eval_review.py) replays the review on past
+PRs, scores it, and never posts to GitHub. Use it to test a `REVIEW.md` change,
+a prompt change, or a different model or thinking level before changing a
+workflow. It follows the recall-and-noise method of Claude Code's code-review
+eval. It needs Docker, Git, Python 3, `jq`, and `OPENROUTER_API_KEY`, and only
+the Python standard library.
+
+The dataset is a JSON file with PRs that shipped a known bug, plus healthy PRs
+of similar size and area that have no known bug:
+
+```json
+{"cases": [
+  {"id": "pr-101", "pr_number": 101, "base_sha": "<full SHA>", "head_sha": "<full SHA>",
+   "title": "PR title", "body": "PR description", "split": "train",
+   "expected_findings": [{"id": "pr-101-1", "path": "src/refunds/retry.py",
+     "description": "A retried refund sends a new idempotency key, so it can be paid twice."}]},
+  {"id": "pr-102", "base_sha": "<full SHA>", "head_sha": "<full SHA>", "split": "holdout",
+   "expected_findings": []}
+]}
+```
+
+`split` is `train` (the default) or `holdout`. Tune on train cases and use
+holdout cases as a fair check. `title` defaults to the head commit's subject.
+`eval_review.py import-claude` converts a Claude Code eval set from
+`.claude/code-review/eval/cases.yaml`. `import-claude --template` writes a
+starter dataset.
+
+```sh
+cd path/to/clone  # holds every case's base and head commits
+python3 pi-code-review/eval_review.py run --dataset cases.json --out runs/baseline \
+  --model openrouter/anthropic/claude-sonnet-4.6 --model openrouter/openai/gpt-5 \
+  --thinking high --runs 3 --review-md REVIEW.md
+python3 pi-code-review/eval_review.py run --dataset cases.json --out runs/candidate \
+  --model openrouter/anthropic/claude-sonnet-4.6 --review-md REVIEW.candidate.md
+python3 pi-code-review/eval_review.py score runs/baseline runs/candidate \
+  --judge-model openrouter/anthropic/claude-sonnet-4.6
+python3 pi-code-review/eval_review.py compare runs/baseline runs/candidate
+```
+
+`run` replays each case `--runs` times for every `--model` and `--thinking`
+pair through `review.sh`'s offline mode (`REVIEW_EVAL_MODE=1`). That mode runs
+the same prompt, container, proxy, and result validation as a PR review. It
+builds the PR from local git history without local filters or diff text
+conversion, leaves out historical review comments, reviews, and CI results,
+and drops the GitHub and Linear keys. It writes each validated review to disk. Each pair gets its own directory with the reviews,
+the model and thinking level, the SHA-256 of the prompt and the `REVIEW.md` used,
+each review's duration, and Pi's token usage. By default each case uses the
+`REVIEW.md` on its base commit, as in production. Use `--review-md FILE` to test
+a candidate file on every case, or `--no-review-md` to run without one.
+The candidate file is copied into the run directory once, so editing it during
+a run does not change the rules. `--review-guidance` and `--prompt` replay those
+inputs, and `--jobs` runs reviews in parallel. Each run needs a new `--out`
+directory; an existing run is never reused.
+
+`score` sends each review's `[P0]`–`[P2]` findings and the expected findings to
+an OpenRouter judge model, then reports, overall and per split:
+
+- **Recall**: the share of expected findings caught. A finding counts as caught
+  only when it matched in more than half of the case's runs (2 of 3), and a
+  failed review counts as a miss.
+- **Noise**: inline findings per review on healthy PRs, and the share of those
+  reviews that requested changes.
+
+`compare` takes two or more scored runs and prints a leaderboard: model,
+thinking, recall per split, noise, failed reviews, average latency, and average
+tokens. It also prints deltas against the first run, a per-bug catch matrix,
+and which bugs each run newly caught or missed. It warns when runs used
+different judges, cases, or run counts. Keep the judge model fixed across
+compared runs. Small datasets give rough numbers, so repeat runs before
+trusting a small difference.
 
 ## Drive sync
 
