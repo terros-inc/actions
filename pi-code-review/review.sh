@@ -80,9 +80,11 @@ gather_replay_context() {
   # Rebuild the PR as it was opened. Historical review comments, reviews, and
   # post-merge checks are withheld so they cannot reveal the expected findings.
   merge_base=$(git merge-base "$base_sha" "$HEAD_SHA") || fail "The base and head commits share no history."
-  # --no-textconv keeps local diff drivers, such as decryption, out of the diff.
-  git diff --no-color --no-ext-diff --no-textconv "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
-  git diff --no-ext-diff --no-textconv --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
+  # --no-textconv keeps local diff drivers, such as decryption, out of the diff,
+  # and the submodule options stop local configuration from expanding or hiding
+  # gitlink changes.
+  git diff --no-color --no-ext-diff --no-textconv --submodule=short --ignore-submodules=dirty "$merge_base" "$HEAD_SHA" -- > "$review_dir/context/diff.patch"
+  git diff --no-ext-diff --no-textconv --submodule=short --ignore-submodules=dirty --name-only -z "$merge_base" "$HEAD_SHA" -- > "$review_dir/changed-files"
   python3 -I - "$review_dir/changed-files" "$review_dir/context/pr.json" <<'PY'
 import json
 import os

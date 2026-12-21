@@ -1028,6 +1028,42 @@ else:
                     self.assertIn("-STORED_MARKER before", diff)
                     self.assertIn("+STORED_MARKER after", diff)
 
+    def test_replay_diff_shows_submodule_updates_only_as_commit_ids(self):
+        # A local diff.submodule=diff would start a nested diff that ignores the
+        # outer --no-textconv, and diff.ignoreSubmodules=all would hide the update.
+        git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+               "-c", "protocol.file.allow=always"]
+        sub = self.root / "sub"
+        subprocess.run(["git", "init", "-q", str(sub)], check=True)
+        (sub / ".gitattributes").write_text("*.secret diff=marker\n")
+        (sub / "token.secret").write_text("STORED_MARKER before\n")
+        subprocess.run([*git, "-C", str(sub), "add", "."], check=True)
+        subprocess.run([*git, "-C", str(sub), "commit", "-qm", "sub base"], check=True)
+        subprocess.run([*git, "-C", str(self.repo), "submodule", "add", "-q", str(sub), "vendor"], check=True)
+        subprocess.run([*git, "-C", str(self.repo), "commit", "-qm", "add submodule"], check=True)
+        base = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+        vendor = self.repo / "vendor"
+        (vendor / "token.secret").write_text("STORED_MARKER after\n")
+        subprocess.run([*git, "-C", str(vendor), "commit", "-qam", "sub head"], check=True)
+        new_commit = subprocess.check_output(["git", "-C", str(vendor), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run([*git, "-C", str(self.repo), "commit", "-qm", "bump submodule", "vendor"], check=True)
+        head = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True).strip()
+        add_marker_filters(vendor)
+        for key, value in (("diff.submodule", "diff"), ("diff.ignoreSubmodules", "all")):
+            subprocess.run(["git", "-C", str(self.repo), "config", key, value], check=True)
+        expanded = subprocess.run(["git", "-C", str(self.repo), "-c", "diff.ignoreSubmodules=none", "diff",
+                                   "--no-ext-diff", "--no-textconv", base, head],
+                                  check=True, capture_output=True).stdout
+        self.assertIn(b"FILTERED_MARKER", expanded, "fixture nested diff must convert for this test to mean anything")
+
+        result, _ = self.replay(HEAD_SHA=head, REVIEW_BASE_SHA=base, FAKE_RESULT=self.environment["FAKE_RESULT"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        diff = (self.capture / "diff.patch").read_text()
+        self.assertIn(f"+Subproject commit {new_commit}", diff)
+        self.assertNotIn("MARKER", diff)
+        pr = json.loads((self.capture / "pr.json").read_text())
+        self.assertEqual([entry["path"] for entry in pr["files"]], ["vendor"])
+
     def test_container_sees_only_pi_runtime_files_from_the_action(self):
         action = self.root / "action"
         shutil.copytree(ACTION_DIR, action, ignore=shutil.ignore_patterns("__pycache__"))
