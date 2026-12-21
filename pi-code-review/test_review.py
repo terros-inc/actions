@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 from contextlib import redirect_stderr
 import subprocess
@@ -104,9 +105,8 @@ class PromptTests(unittest.TestCase):
         for rules in ("", " \n"):
             self.assertEqual(prepare_prompt.assemble(template, "", rules), "Before\n\nReport")
 
-    def test_shipped_prompt_has_review_rules_slot(self):
+    def test_shipped_prompt_leaves_no_template_tokens(self):
         prompt = (ACTION_DIR / "prompt.md").read_text()
-        self.assertIn("{{REVIEW_RULES}}Report only concrete", prompt)
         self.assertNotIn("{{", prepare_prompt.assemble(prompt, "", "Base rule"))
 
 
@@ -119,7 +119,8 @@ class ReviewRulesTests(unittest.TestCase):
         (self.repo / "docs").mkdir()
         (self.repo / "REVIEW.md").write_text("Base rule {{SUBJECT}}\n")
         (self.repo / "docs/REVIEW.md").write_text("Docs rule\n")
-        (self.repo / "big.md").write_text("x" * (review_rules.MAX_RULES_BYTES + 1))
+        (self.repo / "big.md").write_text("x" * (102400 + 1))
+        (self.repo / "limit.md").write_text("x" * 102400)
         (self.repo / "binary.md").write_bytes(b"\xff\xfe")
         os.symlink("REVIEW.md", self.repo / "link.md")
         self.git("add", ".")
@@ -139,6 +140,7 @@ class ReviewRulesTests(unittest.TestCase):
         self.assertEqual(review_rules.load_from_base(self.base, "REVIEW.md", self.repo),
                          ("Base rule {{SUBJECT}}\n", None))
         self.assertEqual(review_rules.load_from_base(self.base, "docs/REVIEW.md", self.repo), ("Docs rule\n", None))
+        self.assertEqual(review_rules.load_from_base(self.base, "limit.md", self.repo), ("x" * 102400, None))
 
     def test_missing_rules_are_skipped_quietly(self):
         for path in ("added.md", "absent.md", "docs/absent.md"):
@@ -576,8 +578,9 @@ if args[:2] == ['pr', 'view']:
         raise SystemExit(1)
     if views > 1 and os.environ.get('FAKE_STALE'):
         head = 'b' * 40
+    base = 'd' * 40 if views > 1 and os.environ.get('FAKE_BASE_CHANGED') else os.environ['FAKE_BASE']
     state = 'CLOSED' if os.environ.get('FAKE_CLOSED') == str(views) else 'OPEN'
-    print(json.dumps({'title':'Fixture','body':'','state':state,'headRefOid':head,'baseRefOid':os.environ['FAKE_BASE'],'isDraft':False,'files':[{'path':'src/main.py'}]}))
+    print(json.dumps({'title':'Fixture','body':'','state':state,'headRefOid':head,'baseRefOid':base,'isDraft':False,'files':[{'path':'src/main.py'}]}))
 elif args[:2] == ['pr', 'diff']:
     print('diff --git a/src/main.py b/src/main.py')
 elif args[:2] == ['pr', 'checks']:
@@ -625,6 +628,10 @@ elif args[0] == 'run':
     mounts = [args[index + 1] for index, arg in enumerate(args[:-1]) if arg == '--mount']
     workspace = next(m for m in mounts if 'target=/workspace' in m)
     snapshot = pathlib.Path(workspace.split(',')[1].removeprefix('source='))
+    action = next(m for m in mounts if 'target=/review/action' in m)
+    action_dir = pathlib.Path(action.split(',')[1].removeprefix('source='))
+    (capture / 'action-files.json').write_text(json.dumps(sorted(
+        str(path.relative_to(action_dir)) for path in action_dir.rglob('*'))))
     context = next(m for m in mounts if 'target=/review/context' in m)
     context_dir = pathlib.Path(context.split(',')[1].removeprefix('source='))
     (capture / 'prompt.md').write_text((context_dir / 'prompt.md').read_text())
@@ -754,6 +761,13 @@ else:
         result = self.run_launcher(FAKE_STALE="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.capture / "posted.json").exists())
+
+    def test_changed_base_prevents_post(self):
+        result = self.run_launcher(FAKE_BASE_CHANGED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("base changed during review", result.stderr)
+        self.assertTrue((self.capture / "docker-args.json").exists())
+        self.assertFalse((self.capture / "post-attempts.json").exists())
 
     def test_empty_success_fails_before_json_validation_or_publication(self):
         result = self.run_launcher(FAKE_RESULT="")
@@ -893,10 +907,28 @@ else:
                          (self.base, self.head, "openrouter/anthropic/claude-sonnet-4.6", "high"))
         self.assertEqual(meta["review_rules_source"], "base")
         self.assertEqual(meta["prompt_sha256"], hashlib.sha256((output / "prompt.md").read_bytes()).hexdigest())
+        self.assertEqual(meta["prompt_template_sha256"],
+                         hashlib.sha256((ACTION_DIR / "prompt.md").read_bytes()).hexdigest())
         self.assertEqual(meta["review_rules_sha256"],
                          hashlib.sha256(b"Base rule: keep {{SUBJECT}} literal.\n").hexdigest())
         self.assertEqual(json.loads((output / "usage.json").read_text())["totalTokens"], 1500)
         self.assertIn("nothing was posted", result.stdout)
+
+    def test_container_sees_only_pi_runtime_files_from_the_action(self):
+        action = self.root / "action"
+        shutil.copytree(ACTION_DIR, action, ignore=shutil.ignore_patterns("__pycache__"))
+        (action / "dataset.json").write_text('{"expected_findings": "answer key"}')
+        (action / "runs").mkdir()
+        (action / "runs" / "score.json").write_text("{}")
+        for overrides in ({}, {"REVIEW_EVAL_MODE": "1", "REVIEW_OUTPUT_DIR": str(self.root),
+                               "REVIEW_BASE_SHA": self.base}):
+            with self.subTest(overrides=overrides):
+                result = self.run_launcher(REVIEW_ACTION_PATH=str(action), **overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads((self.capture / "action-files.json").read_text()),
+                                 ["linear-graphql.mjs", "run-pi.sh"])
+                args = json.loads((self.capture / "docker-args.json").read_text())
+                self.assertEqual(args[-2:], ["/bin/bash", "/review/action/run-pi.sh"])
 
     def test_offline_replay_uses_a_candidate_rules_file_or_none(self):
         candidate = self.root / "REVIEW.candidate.md"

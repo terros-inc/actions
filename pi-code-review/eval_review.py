@@ -44,7 +44,9 @@ SPLITS = ("train", "holdout")
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-SEVERITY_RE = re.compile(r"\s*\[P([0-3])\]")
+SEVERITY_RE = re.compile(r"\s*(?:#{1,6}\s*)?(?:[*_`]{1,3}\s*)?\[P([0-3])\]")
+MARKER_RE = re.compile(r"\[P([0-3])\]")
+JUDGE_FENCE_RE = re.compile(r"```json[ \t]*\n(.*)\n```", re.S)
 SCORED_SEVERITIES = {0, 1, 2}
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 CLAUDE_EVAL_DIR = Path(".claude/code-review/eval")
@@ -225,14 +227,14 @@ def review_environment(case, config, output_dir, runner_temp, repo):
         "REVIEW_RULES_PATH": config["review_rules_path"],
     })
     if config["review_md"]["mode"] == "file":
-        environment["REVIEW_RULES_FILE"] = config["review_md"]["file"]
+        environment["REVIEW_RULES_FILE"] = config["review_rules_file"]
     return environment
 
 
-def run_review_sh(environment, repo, timeout):
+def run_review_sh(environment, repo):
     """Run the action's own launcher in offline replay mode."""
     return subprocess.run(["bash", str(ACTION_DIR / "review.sh")], cwd=repo, env=environment,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True)
 
 
 def read_json_file(path, default=None):
@@ -246,7 +248,7 @@ def write_json(path, data):
     Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def replay_one(case, run_index, run_dir, config, repo, timeout, launcher=run_review_sh):
+def replay_one(case, run_index, run_dir, config, repo, launcher=run_review_sh):
     output_dir = Path(run_dir) / "cases" / case["id"] / f"run-{run_index}"
     output_dir.mkdir(parents=True, exist_ok=True)
     for stale in ("review.json", "meta.json", "usage.json", "prompt.md", "record.json"):
@@ -256,13 +258,13 @@ def replay_one(case, run_index, run_dir, config, repo, timeout, launcher=run_rev
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="pi-review-eval-") as runner_temp:
         environment = review_environment(case, config, output_dir, runner_temp, repo)
-        try:
-            result = launcher(environment, repo, timeout)
-            status, stderr = result.returncode, result.stderr or ""
-        except subprocess.TimeoutExpired:
-            status, stderr = None, f"Timed out after {timeout} seconds."
+        result = launcher(environment, repo)
+        status, stderr = result.returncode, result.stderr or ""
     record["duration_s"] = round(time.monotonic() - started, 3)
     review = read_json_file(output_dir / "review.json")
+    meta = read_json_file(output_dir / "meta.json", {})
+    if status == 0 and meta.get("prompt_template_sha256") != config["prompt_template_sha256"]:
+        status, stderr = 1, "The prompt template changed during the run; this review was not counted."
     if status == 0 and isinstance(review, dict):
         record["status"] = "ok"
         record["event"] = review.get("event")
@@ -274,7 +276,6 @@ def replay_one(case, run_index, run_dir, config, repo, timeout, launcher=run_rev
     usage = read_json_file(output_dir / "usage.json", {})
     if usage:
         record["usage"] = usage
-    meta = read_json_file(output_dir / "meta.json", {})
     for field in ("prompt_sha256", "review_rules_sha256", "review_rules_source"):
         if field in meta:
             record[field] = meta[field]
@@ -293,20 +294,20 @@ def run_configs(args):
             raise EvalError(f"--thinking must be one of {', '.join(THINKING_LEVELS)}")
     if args.review_md and args.no_review_md:
         raise EvalError("Use either --review-md or --no-review-md")
+    rules_path = "REVIEW.md" if args.review_rules_path is None else args.review_rules_path
+    review_md_bytes = None
     if args.review_md:
-        review_file = Path(args.review_md).resolve()
         try:
-            data = review_file.read_bytes()
+            review_md_bytes = Path(args.review_md).resolve().read_bytes()
         except OSError as error:
             raise EvalError(f"Cannot read --review-md {args.review_md}: {error.strerror}") from None
-        review_md = {"mode": "file", "file": str(review_file), "sha256": sha256_bytes(data)}
-        rules_path = args.review_rules_path or "REVIEW.md"
-    elif args.no_review_md:
+        review_md = {"mode": "file", "sha256": sha256_bytes(review_md_bytes)}
+    elif args.no_review_md or not rules_path:
         review_md = {"mode": "none"}
         rules_path = ""
     else:
-        rules_path = args.review_rules_path or "REVIEW.md"
         review_md = {"mode": "base", "path": rules_path}
+    template_sha = sha256_bytes((ACTION_DIR / "prompt.md").read_bytes())
     configs = []
     for model, thinking in itertools.product(models, thinkings):
         configs.append({
@@ -316,7 +317,9 @@ def run_configs(args):
             "image": args.image,
             "repository": args.repository,
             "review_md": review_md,
+            "review_md_bytes": review_md_bytes,
             "review_rules_path": rules_path,
+            "prompt_template_sha256": template_sha,
             "review_guidance": args.review_guidance or "",
             "prompt": args.prompt or "",
         })
@@ -336,6 +339,7 @@ def build_image(tag, pi_version, node_version):
 
 def command_run(args, launcher=run_review_sh):
     repo = Path(args.repo).resolve()
+    args.dataset = str(Path(args.dataset).resolve())
     cases, dataset_sha = load_dataset(args.dataset)
     selected = select_cases(cases, args.split, set(args.cases.split(",")) if args.cases else None)
     if args.runs < 1:
@@ -352,13 +356,18 @@ def command_run(args, launcher=run_review_sh):
     configs = run_configs(args)
     check_commits(repo, selected)
 
-    out = Path(args.out or f"pi-review-eval/{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}")
+    out = Path(args.out or f"pi-review-eval/{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}").resolve()
+    for config in configs:
+        if (out / config["slug"] / "run.json").exists():
+            raise EvalError(f"{out / config['slug']} already holds a run; choose another --out")
     tasks = []
     for config in configs:
         run_dir = out / config["slug"]
-        if (run_dir / "run.json").exists() and not args.resume:
-            raise EvalError(f"{run_dir} already holds a run; pass --resume to finish it or choose another --out")
         run_dir.mkdir(parents=True, exist_ok=True)
+        if config["review_md_bytes"] is not None:
+            rules_file = run_dir / "review-rules.md"
+            rules_file.write_bytes(config["review_md_bytes"])
+            config["review_rules_file"] = str(rules_file)
         manifest = {
             "format": RUN_FORMAT,
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -366,31 +375,19 @@ def command_run(args, launcher=run_review_sh):
             "thinking": config["thinking"],
             "runs": args.runs,
             "split": args.split,
-            "dataset": {"path": str(Path(args.dataset).resolve()), "sha256": dataset_sha,
+            "dataset": {"path": args.dataset, "sha256": dataset_sha,
                         "case_ids": [case["id"] for case in selected]},
-            "review_md": {key: value for key, value in config["review_md"].items() if key != "file"},
+            "review_md": config["review_md"],
             "review_guidance_sha256": sha256_text(config["review_guidance"]) if config["review_guidance"] else None,
             "prompt_sha256_extra": sha256_text(config["prompt"]) if config["prompt"] else None,
-            "prompt_template_sha256": sha256_bytes((ACTION_DIR / "prompt.md").read_bytes()),
+            "prompt_template_sha256": config["prompt_template_sha256"],
             "image": config["image"],
             "repository": config["repository"],
         }
-        previous = read_json_file(run_dir / "run.json")
-        if previous:
-            for key in ("model", "thinking", "runs", "review_md", "review_guidance_sha256",
-                        "prompt_sha256_extra", "prompt_template_sha256"):
-                if previous.get(key) != manifest[key]:
-                    raise EvalError(f"--resume: {run_dir} was started with a different {key}")
-            if previous["dataset"]["case_ids"] != manifest["dataset"]["case_ids"]:
-                raise EvalError(f"--resume: {run_dir} was started with different cases")
-            manifest["created_at"] = previous["created_at"]
         write_json(run_dir / "dataset.json", {"cases": selected})
         write_json(run_dir / "run.json", manifest)
         for case in selected:
             for run_index in range(1, args.runs + 1):
-                record = read_json_file(run_dir / "cases" / case["id"] / f"run-{run_index}" / "record.json")
-                if args.resume and record and record.get("status") == "ok":
-                    continue
                 tasks.append((config, run_dir, case, run_index))
 
     total = len(tasks)
@@ -402,7 +399,7 @@ def command_run(args, launcher=run_review_sh):
     def work(task):
         nonlocal done
         config, run_dir, case, run_index = task
-        record = replay_one(case, run_index, run_dir, config, repo, args.timeout, launcher)
+        record = replay_one(case, run_index, run_dir, config, repo, launcher)
         with lock:
             done += 1
             detail = (f"{record['event']}, {record['inline_findings']} inline finding(s)"
@@ -436,16 +433,21 @@ def command_run(args, launcher=run_review_sh):
 # Score -----------------------------------------------------------------------
 
 def findings_of(review):
-    """The review's [P0]-[P2] findings: inline comments plus a summary that names one."""
+    """The review's [P0]-[P2] findings: inline comments plus each one named in the summary."""
     findings = []
     for comment in review.get("comments") or []:
-        match = SEVERITY_RE.match(comment.get("body") or "")
+        body = comment.get("body") or ""
+        match = SEVERITY_RE.match(body)
         if match and int(match.group(1)) in SCORED_SEVERITIES:
             findings.append({"path": comment.get("path"), "line": comment.get("line"),
-                             "severity": f"P{match.group(1)}", "text": comment["body"][:4000]})
+                             "severity": f"P{match.group(1)}", "text": body})
     body = review.get("body") or ""
-    if re.search(r"\[P[0-2]\]", body):
-        findings.append({"path": None, "line": None, "severity": "summary", "text": body[:6000]})
+    markers = list(MARKER_RE.finditer(body))
+    for index, marker in enumerate(markers):
+        if int(marker.group(1)) in SCORED_SEVERITIES:
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(body)
+            findings.append({"path": None, "line": None, "severity": f"P{marker.group(1)}",
+                             "text": body[marker.start():end].strip()})
     return findings
 
 
@@ -474,33 +476,39 @@ def judge_messages(expected, findings):
 def parse_judge_response(text, expected_ids, finding_count):
     """Return {expected_id: finding number or None}; reject malformed verdicts."""
     cleaned = text.strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("no JSON object in the judge response")
-    data = json.loads(cleaned[start:end + 1])
+    if not cleaned.startswith("{"):
+        fenced = JUDGE_FENCE_RE.fullmatch(cleaned)
+        if not fenced:
+            raise ValueError("the judge response is not a JSON object")
+        cleaned = fenced.group(1)
+    data = json.loads(cleaned)
     entries = data.get("matches") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         raise ValueError("judge response has no matches list")
-    matches = {expected_id: None for expected_id in expected_ids}
-    used = set()
+    matches = {}
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("expected_id") not in matches:
-            continue
-        number = entry.get("finding")
-        if number is None or matches[entry["expected_id"]] is not None:
-            continue
-        if type(number) is not int or not 1 <= number <= finding_count:
-            raise ValueError(f"judge named an unknown finding: {number!r}")
-        if number in used:
-            continue
-        used.add(number)
-        matches[entry["expected_id"]] = number
-    return matches
+        if not isinstance(entry, dict) or "finding" not in entry:
+            raise ValueError("each judge match needs an expected_id and a finding")
+        expected_id, number = entry.get("expected_id"), entry["finding"]
+        if expected_id not in expected_ids:
+            raise ValueError(f"judge named an unknown expected finding: {expected_id!r}")
+        if expected_id in matches:
+            raise ValueError(f"judge matched {expected_id} more than once")
+        if number is not None:
+            if type(number) is not int or not 1 <= number <= finding_count:
+                raise ValueError(f"judge named an unknown finding: {number!r}")
+            if number in matches.values():
+                raise ValueError(f"judge matched finding {number} to more than one expected finding")
+        matches[expected_id] = number
+    missing = [expected_id for expected_id in expected_ids if expected_id not in matches]
+    if missing:
+        raise ValueError(f"judge gave no verdict for {', '.join(missing)}")
+    return {expected_id: matches[expected_id] for expected_id in expected_ids}
 
 
 def openrouter_judge(model, api_key, opener=urlopen, timeout=300):
     """Build a judge(messages) -> text function backed by OpenRouter."""
-    model_id = model.removeprefix("openrouter/")
+    model_id = model[len("openrouter/"):]
 
     def judge(messages):
         body = json.dumps({"model": model_id, "messages": messages, "temperature": 0}).encode()
@@ -515,9 +523,12 @@ def openrouter_judge(model, api_key, opener=urlopen, timeout=300):
         except (URLError, TimeoutError, json.JSONDecodeError) as error:
             raise EvalError(f"Judge request failed: {type(error).__name__}") from None
         try:
-            return data["choices"][0]["message"]["content"]
+            content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise EvalError("Judge response had no message content") from None
+            content = None
+        if not isinstance(content, str):
+            raise ValueError("judge response had no message content")
+        return content
 
     return judge
 
@@ -695,6 +706,8 @@ def format_score(score):
 
 
 def command_score(args, judge=None):
+    if not args.judge_model.startswith("openrouter/") or args.judge_model == "openrouter/":
+        raise EvalError(f"--judge-model must use the openrouter/model format: {args.judge_model}")
     if judge is None:
         api_key = os.environ.get("OPENROUTER_API_KEY")
         if not api_key:
@@ -1033,7 +1046,10 @@ def convert_claude_cases(data):
         match = re.fullmatch(r"pr-([1-9][0-9]*)", name)
         if match:
             entry["pr_number"] = int(match.group(1))
-        for index, finding in enumerate(case.get("expected_findings") or []):
+        findings = case.get("expected_findings")
+        if not isinstance(findings, list):
+            raise EvalError(f"{name}: expected_findings must be a list ([] for a healthy PR)")
+        for index, finding in enumerate(findings):
             if not isinstance(finding, dict):
                 raise EvalError(f"{name}: expected finding {index + 1} is not a mapping")
             description = str(finding.get("summary") or "").strip()
@@ -1123,7 +1139,7 @@ def parser():
     rules = run.add_mutually_exclusive_group()
     rules.add_argument("--review-md", help="candidate REVIEW.md file used in place of the base commit's")
     rules.add_argument("--no-review-md", action="store_true", help="run without repository review rules")
-    run.add_argument("--review-rules-path", help="rules path read from each case's base commit (default REVIEW.md)")
+    run.add_argument("--review-rules-path", help="rules path read from each case's base commit (default REVIEW.md; blank disables)")
     run.add_argument("--review-guidance", help="review_guidance input to replay")
     run.add_argument("--prompt", help="prompt input to replay")
     run.add_argument("--repository", default="local/replay", help="OWNER/REPO named in the review request")
@@ -1131,9 +1147,7 @@ def parser():
     run.add_argument("--pi-version", help="Pi version for the built image (default: action.yml's)")
     run.add_argument("--node-version", help="Node.js version for the built image (default: action.yml's)")
     run.add_argument("--jobs", type=int, default=1, help="reviews to run at once (default 1)")
-    run.add_argument("--timeout", type=int, default=1800, help="seconds per review (default 1800)")
     run.add_argument("--out", help="output directory; each model/thinking pair gets a subdirectory")
-    run.add_argument("--resume", action="store_true", help="finish an interrupted run, keeping completed reviews")
 
     score = commands.add_parser("score", help="judge saved reviews against expected findings")
     score.add_argument("run_dirs", nargs="+", help="run directories, or a run's --out directory")

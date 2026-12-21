@@ -199,8 +199,10 @@ the model and thinking level, the SHA-256 of the prompt and the `REVIEW.md` used
 each review's duration, and Pi's token usage. By default each case uses the
 `REVIEW.md` on its base commit, as in production. Use `--review-md FILE` to test
 a candidate file on every case, or `--no-review-md` to run without one.
-`--review-guidance` and `--prompt` replay those inputs. `--jobs` runs reviews in
-parallel, and `--resume` finishes an interrupted run.
+The candidate file is copied into the run directory once, so editing it during
+a run does not change the rules. `--review-guidance` and `--prompt` replay those
+inputs, and `--jobs` runs reviews in parallel. Each run needs a new `--out`
+directory; an existing run is never reused.
 
 `score` sends each review's `[P0]`–`[P2]` findings and the expected findings to
 an OpenRouter judge model, then reports, overall and per split:

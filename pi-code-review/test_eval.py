@@ -1,5 +1,6 @@
 """Tests for the offline replay and scoring harness."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -115,22 +116,45 @@ class DatasetTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
-    def test_parse_accepts_fenced_json_and_enforces_one_match_per_finding(self):
-        text = '```json\n{"matches": [{"expected_id": "a", "finding": 1}, {"expected_id": "b", "finding": 1},' \
-               ' {"expected_id": "zzz", "finding": 2}]}\n```'
-        self.assertEqual(eval_review.parse_judge_response(text, ["a", "b", "c"], 2),
-                         {"a": 1, "b": None, "c": None})
+    def test_parse_accepts_bare_or_fenced_complete_verdicts(self):
+        verdict = '{"matches": [{"expected_id": "b", "finding": null}, {"expected_id": "a", "finding": 2}]}'
+        for text in (verdict, "```json\n" + verdict + "\n```"):
+            with self.subTest(text=text):
+                self.assertEqual(eval_review.parse_judge_response(text, ["a", "b"], 2), {"a": 2, "b": None})
 
-    def test_parse_rejects_unknown_findings_and_missing_json(self):
-        for text in ('{"matches": [{"expected_id": "a", "finding": 3}]}', "no json", '{"matches": {}}',
-                     '{"matches": [{"expected_id": "a", "finding": "1"}]}'):
+    def test_parse_rejects_incomplete_or_inconsistent_verdicts(self):
+        entry = lambda expected_id, finding: {"expected_id": expected_id, "finding": finding}
+        for matches in ([], [entry("a", 1)], [entry("a", 1), entry("b", 1)],
+                        [entry("a", 1), entry("a", None), entry("b", None)],
+                        [entry("a", 1), entry("b", None), entry("zzz", 2)],
+                        [entry("a", 3), entry("b", None)], [entry("a", "1"), entry("b", None)],
+                        [entry("a", 0), entry("b", None)], [{"expected_id": "a"}, entry("b", None)],
+                        [entry("a", True), entry("b", None)]):
+            with self.subTest(matches=matches), self.assertRaises(ValueError):
+                eval_review.parse_judge_response(json.dumps({"matches": matches}), ["a", "b"], 2)
+        complete = json.dumps({"matches": [entry("a", 1), entry("b", None)]})
+        for text in ("no json", '{"matches": {}}', "Verdict: " + complete, complete + "\nDone.",
+                     "```\n" + complete + "\n```", "```json\n" + complete + "\n```\n```json\n{}\n```"):
             with self.subTest(text=text), self.assertRaises(ValueError):
-                eval_review.parse_judge_response(text, ["a"], 2)
+                eval_review.parse_judge_response(text, ["a", "b"], 2)
 
-    def test_only_p0_to_p2_findings_and_summaries_that_name_one_are_scored(self):
-        findings = eval_review.findings_of({"event": "COMMENT", "body": "Also [P1] unlocated issue", "comments": [
-            comment("[P0] crash"), comment("[P3] nit"), comment("No severity"), comment("  [P2] edge")]})
-        self.assertEqual([finding["severity"] for finding in findings], ["P0", "P2", "summary"])
+    def test_only_p0_to_p2_findings_are_scored_and_summary_findings_stay_separate(self):
+        long_body = "[P1] " + "evidence " * 1000
+        findings = eval_review.findings_of({
+            "event": "COMMENT",
+            "body": "Two unlocated bugs.\n\n**[P1] Duplicate refund**: paid twice.\n### [P3] Style\n"
+                    "[P2] Missing audit event: no record.",
+            "comments": [comment("[P0] crash"), comment("[P3] nit"), comment("No severity"),
+                         comment("  [P2] edge"), comment("**[P1] Bold title**"), comment("### [P2] Heading"),
+                         comment("`[P0]` Code title"), comment(long_body)]})
+        self.assertEqual([finding["severity"] for finding in findings],
+                         ["P0", "P2", "P1", "P2", "P0", "P1", "P1", "P2"])
+        self.assertEqual(findings[5]["text"], long_body)
+        summary = [finding["text"] for finding in findings if finding["path"] is None]
+        self.assertEqual(len(summary), 2)
+        self.assertIn("Duplicate refund", summary[0])
+        self.assertNotIn("Missing audit event", summary[0])
+        self.assertIn("Missing audit event", summary[1])
         self.assertEqual(eval_review.findings_of(review("APPROVE")), [])
 
     def test_openrouter_judge_sends_fixed_request(self):
@@ -150,10 +174,16 @@ class JudgeTests(unittest.TestCase):
 
         judge = eval_review.openrouter_judge("openrouter/vendor/judge", "judge-key", opener=opener)
         self.assertEqual(judge([{"role": "user", "content": "x"}]), '{"matches": []}')
-        self.assertEqual(captured["url"], eval_review.OPENROUTER_URL)
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/chat/completions")
         self.assertEqual(captured["auth"], "Bearer judge-key")
         self.assertEqual(captured["body"]["model"], "vendor/judge")
         self.assertEqual(captured["body"]["temperature"], 0)
+
+        for data in ({"choices": [{"message": {"content": None}}]}, {"choices": [{"message": {"content": ["x"]}}]},
+                     {"choices": []}):
+            fake = lambda request, timeout, data=data: Response(json.dumps(data).encode())
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                eval_review.openrouter_judge("openrouter/vendor/judge", "judge-key", opener=fake)([])
 
 
 class ScoringTests(unittest.TestCase):
@@ -230,6 +260,21 @@ class ScoringTests(unittest.TestCase):
         with self.assertRaisesRegex(eval_review.EvalError, "no valid verdict"):
             eval_review.score_run_dir(run_dir, judge, "judge")
         self.assertEqual(len(calls), 3)
+
+    def test_incomplete_verdict_is_retried_and_never_cached(self):
+        run_dir = write_run(self.root / "partial", [case("bug", findings=["f1", "f2"])],
+                            {"bug": [review("REQUEST_CHANGES", "[P1] f1", "[P1] f2")]}, runs=1)
+        judge = lambda messages: '{"matches": []}'
+        with self.assertRaisesRegex(eval_review.EvalError, "no valid verdict"):
+            eval_review.score_run_dir(run_dir, judge, "judge")
+        self.assertFalse((run_dir / "cases" / "bug" / "run-1" / "judge.json").exists())
+
+    def test_score_command_requires_an_openrouter_judge_model(self):
+        self.standard_run()
+        args = eval_review.parser().parse_args(["score", str(self.root), "--judge-model", "vendor/judge"])
+        with self.assertRaisesRegex(eval_review.EvalError, "openrouter/model"):
+            eval_review.command_score(args, judge=KeywordJudge())
+        self.assertFalse((self.root / "model-a" / "score.json").exists())
 
     def test_score_command_writes_score_json_for_each_run_dir(self):
         self.standard_run("model-a")
@@ -329,16 +374,19 @@ class RunCommandTests(unittest.TestCase):
              "title": "Given title", "body": "Given body", "expected_findings": []},
         ]}))
         self.calls = []
+        self.template_sha = None
 
-    def launcher(self, environment, repo, timeout):
+    def launcher(self, environment, repo):
         self.calls.append(environment)
         output = Path(environment["REVIEW_OUTPUT_DIR"])
         if environment["REVIEW_EVAL_TITLE"] == "Given title" and environment["PI_MODEL"].endswith("flaky"):
             return subprocess.CompletedProcess([], 1, "", "::error::Pi review failed: stopReason=error\n")
         eval_review.write_json(output / "review.json", {"commit_id": environment["HEAD_SHA"], "event": "COMMENT",
                                                         "body": "ok", "comments": []})
+        template_sha = self.template_sha or hashlib.sha256((ACTION_DIR / "prompt.md").read_bytes()).hexdigest()
         eval_review.write_json(output / "meta.json", {"prompt_sha256": "1" * 64, "review_rules_sha256": None,
-                                                      "review_rules_source": "none"})
+                                                      "review_rules_source": "none",
+                                                      "prompt_template_sha256": template_sha})
         eval_review.write_json(output / "usage.json", {"totalTokens": 42})
         return subprocess.CompletedProcess([], 0, "", "")
 
@@ -378,25 +426,67 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertIn("stopReason=error", failed["error"])
 
-    def test_resume_reruns_only_failed_reviews_and_rejects_changed_config(self):
+    def test_an_existing_run_is_never_reused(self):
         self.run_cli("--model", "openrouter/vendor/flaky")
+        self.calls.clear()
         with self.assertRaisesRegex(eval_review.EvalError, "already holds a run"):
             self.run_cli("--model", "openrouter/vendor/flaky")
-        self.calls.clear()
-        self.run_cli("--model", "openrouter/vendor/flaky", "--resume")
-        self.assertEqual(len(self.calls), 2)
-        with self.assertRaisesRegex(eval_review.EvalError, "different review_md"):
-            self.run_cli("--model", "openrouter/vendor/flaky", "--resume", "--no-review-md")
+        self.assertEqual(self.calls, [])
 
-    def test_candidate_review_md_is_recorded_and_passed_as_a_file(self):
+    def test_candidate_review_md_is_snapshotted_once_and_recorded(self):
         candidate = self.root / "REVIEW.candidate.md"
         candidate.write_text("Flag unbounded retries.\n")
+        original = self.launcher
+
+        def editing_launcher(environment, repo):
+            candidate.write_text("Edited mid-run.\n")
+            return original(environment, repo)
+
+        self.launcher = editing_launcher
         self.run_cli("--model", "openrouter/vendor/a", "--review-md", str(candidate))
-        self.assertTrue(all(environment["REVIEW_RULES_FILE"] == str(candidate.resolve()) for environment in self.calls))
+        files = {environment["REVIEW_RULES_FILE"] for environment in self.calls}
+        self.assertEqual(len(files), 1)
+        snapshot = Path(files.pop())
+        self.assertNotEqual(snapshot, candidate.resolve())
+        self.assertEqual(snapshot.read_text(), "Flag unbounded retries.\n")
         manifest = json.loads((self.root / "out" / "vendor_a@high" / "run.json").read_text())
-        self.assertEqual(manifest["review_md"]["mode"], "file")
-        self.assertEqual(manifest["review_md"]["sha256"], eval_review.sha256_text("Flag unbounded retries.\n"))
-        self.assertNotIn("file", manifest["review_md"])
+        self.assertEqual(manifest["review_md"], {
+            "mode": "file", "sha256": hashlib.sha256(b"Flag unbounded retries.\n").hexdigest()})
+
+    def test_blank_rules_path_disables_review_rules(self):
+        self.run_cli("--model", "openrouter/vendor/a", "--review-rules-path", "")
+        self.assertTrue(all(environment["REVIEW_RULES_PATH"] == "" for environment in self.calls))
+        manifest = json.loads((self.root / "out" / "vendor_a@high" / "run.json").read_text())
+        self.assertEqual(manifest["review_md"], {"mode": "none"})
+
+    def test_review_with_a_changed_prompt_template_counts_as_failed(self):
+        self.template_sha = "f" * 64
+        status, _ = self.run_cli("--model", "openrouter/vendor/a")
+        self.assertEqual(status, 1)
+        record = json.loads((self.root / "out" / "vendor_a@high" / "cases" / "pr-7" / "run-1" / "record.json").read_text())
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("prompt template changed", record["error"])
+
+    def test_relative_paths_resolve_before_the_launcher_runs_elsewhere(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        candidate = elsewhere / "candidate.md"
+        candidate.write_text("Rule\n")
+        (elsewhere / "cases.json").write_text(self.dataset.read_text())
+        previous = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, previous)
+        args = eval_review.parser().parse_args([
+            "run", "--dataset", "cases.json", "--repo", str(self.repo), "--image", "pi:test",
+            "--out", "runs/rel", "--runs", "1", "--model", "openrouter/vendor/a", "--review-md", "candidate.md"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(eval_review.command_run(args, launcher=self.launcher), 0)
+        for environment in self.calls:
+            self.assertTrue(Path(environment["REVIEW_OUTPUT_DIR"]).is_absolute())
+            self.assertTrue(Path(environment["REVIEW_RULES_FILE"]).is_absolute())
+            self.assertTrue(str(environment["REVIEW_OUTPUT_DIR"]).startswith(str(elsewhere.resolve() / "runs" / "rel")))
+        manifest = json.loads((elsewhere / "runs" / "rel" / "vendor_a@high" / "run.json").read_text())
+        self.assertEqual(manifest["dataset"]["path"], str((elsewhere / "cases.json").resolve()))
 
     def test_missing_commits_and_bad_models_fail_before_any_review(self):
         data = json.loads(self.dataset.read_text())
@@ -408,9 +498,27 @@ class RunCommandTests(unittest.TestCase):
             self.run_cli("--model", "vendor/a")
         self.assertEqual(self.calls, [])
 
-    def test_action_defaults_are_read_from_action_yml(self):
-        self.assertRegex(eval_review.action_default("pi_version"), r"^\d+\.\d+\.\d+$")
-        self.assertEqual(eval_review.action_default("review_rules_path"), "REVIEW.md")
+    def test_default_image_is_built_with_the_action_input_defaults(self):
+        action = self.root / "action"
+        action.mkdir()
+        (action / "prompt.md").write_text("Template\n")
+        (action / "action.yml").write_text(
+            'name: "Fixture"\ninputs:\n  pi_version:\n    description: "Pi"\n    default: "9.8.7"\n'
+            '  node_version:\n    required: false\n    default: "31"\nruns:\n  using: "composite"\n')
+        self.template_sha = hashlib.sha256(b"Template\n").hexdigest()
+        built = []
+        launcher = self.launcher
+        with patch.object(eval_review, "ACTION_DIR", action), \
+                patch.object(eval_review, "run_review_sh", launcher), \
+                patch.object(eval_review, "build_image", lambda *build: built.append(build)), \
+                patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            args = eval_review.parser().parse_args([
+                "run", "--dataset", str(self.dataset), "--repo", str(self.repo), "--out", str(self.root / "out"),
+                "--runs", "1", "--model", "openrouter/vendor/a"])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(eval_review.command_run(args, launcher=launcher), 0)
+        self.assertEqual(built, [("pi-code-review:eval", "9.8.7", "31")])
+        self.assertTrue(all(environment["PI_REVIEW_IMAGE"] == "pi-code-review:eval" for environment in self.calls))
 
 
 class UsageTests(unittest.TestCase):
@@ -460,6 +568,12 @@ cases:
 
 
 class ImportTests(unittest.TestCase):
+    def test_case_without_expected_findings_is_rejected(self):
+        data = eval_review.parse_yaml_subset(CLAUDE_CASES)
+        del data["cases"][1]["expected_findings"]
+        with self.assertRaisesRegex(eval_review.EvalError, "expected_findings"):
+            eval_review.convert_claude_cases(data)
+
     def test_yaml_subset_parses_eval_cases(self):
         data = eval_review.parse_yaml_subset(CLAUDE_CASES)
         first = data["cases"][0]

@@ -73,7 +73,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$review_dir/context" "$review_dir/workspace"
+mkdir -p "$review_dir/context" "$review_dir/workspace" "$review_dir/action"
+cp "$REVIEW_ACTION_PATH/run-pi.sh" "$REVIEW_ACTION_PATH/linear-graphql.mjs" "$review_dir/action/"
 
 gather_replay_context() {
   # Rebuild the PR as it was opened. Historical review comments, reviews, and
@@ -91,7 +92,7 @@ with open(sys.argv[1], "rb") as names:
 pr = {
     "title": os.environ.get("REVIEW_EVAL_TITLE", ""),
     "body": os.environ.get("REVIEW_EVAL_BODY", ""),
-    "baseRefName": os.environ.get("REVIEW_EVAL_BASE_REF", ""),
+    "baseRefName": "",
     "baseRefOid": os.environ["REVIEW_BASE_SHA"],
     "headRefOid": os.environ["HEAD_SHA"],
     "files": [{"path": path} for path in paths],
@@ -232,7 +233,7 @@ docker run --rm --read-only --user "$(id -u):$(id -g)" \
   --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
   --mount "type=bind,source=$review_dir/workspace,target=/workspace,readonly" \
   --mount "type=bind,source=$review_dir/context,target=/review/context,readonly" \
-  --mount "type=bind,source=$REVIEW_ACTION_PATH,target=/review/action,readonly" \
+  --mount "type=bind,source=$review_dir/action,target=/review/action,readonly" \
   --env PI_MODEL_ID="review-proxy/$openrouter_model" \
   --env PI_THINKING="$PI_THINKING" \
   "$PI_REVIEW_IMAGE" /bin/bash /review/action/run-pi.sh \
@@ -265,7 +266,7 @@ if [[ "$eval_mode" == 1 ]]; then
   cp "$review_dir/context/prompt.md" "$REVIEW_OUTPUT_DIR/prompt.md"
   python3 "$REVIEW_ACTION_PATH/extract_result.py" --usage "$review_dir/events.jsonl" "$REVIEW_OUTPUT_DIR/usage.json"
   RULES_SOURCE=$rules_source MERGE_BASE=$merge_base BASE_SHA=$base_sha \
-    python3 - "$review_dir/context/prompt.md" "$rules_file" "$REVIEW_OUTPUT_DIR/meta.json" <<'PY'
+    python3 - "$review_dir/context/prompt.md" "$rules_file" "$REVIEW_OUTPUT_DIR/meta.json" "$REVIEW_ACTION_PATH/prompt.md" <<'PY'
 import hashlib
 import json
 import os
@@ -283,6 +284,7 @@ meta = {
     "merge_base": os.environ["MERGE_BASE"],
     "head_sha": os.environ["HEAD_SHA"],
     "prompt_sha256": digest(sys.argv[1]),
+    "prompt_template_sha256": digest(sys.argv[4]),
     "review_rules_source": os.environ["RULES_SOURCE"] if rules_present else "none",
     "review_rules_sha256": digest(sys.argv[2]) if rules_present else None,
 }
@@ -293,9 +295,10 @@ PY
   exit 0
 fi
 
-current_pr=$(gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" --json state,headRefOid)
+current_pr=$(gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" --json state,headRefOid,baseRefOid)
 [[ "$(jq -r '.state' <<< "$current_pr")" == "OPEN" ]] || fail "The pull request closed during review."
 [[ "$(jq -r '.headRefOid' <<< "$current_pr")" == "$HEAD_SHA" ]] || fail "The pull request head changed during review; no review was posted."
+[[ "$(jq -r '.baseRefOid // ""' <<< "$current_pr")" == "$base_sha" ]] || fail "The pull request base changed during review; no review was posted."
 
 # Each inline finding is a separate write. A failed CLI call may have reached
 # GitHub even when its response was lost, so never retry it automatically.
