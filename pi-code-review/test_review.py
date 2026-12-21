@@ -53,15 +53,21 @@ def fake_rules_api(args, origin, env):
         commit = {"__typename": "Commit", "oid": oid} if git("cat-file", "-e", oid + "^{commit}").returncode == 0 else None
         kind = git("cat-file", "-t", expression).stdout.decode().strip()
         tree = {"__typename": kind.capitalize()} if kind else None
-        if kind == "tree":
+        incomplete = env.get("FAKE_INCOMPLETE", "")
+        if incomplete == "root-tree" and expression.endswith(":"):
+            tree = None
+        if tree and kind == "tree":
             tree["entries"] = []
             for record in git("ls-tree", "-z", "-l", expression).stdout.split(b"\0"):
                 if not record:
                     continue
                 metadata, _, name = record.partition(b"\t")
                 mode, kind, entry_oid, size = metadata.decode().split()
-                tree["entries"].append({"name": name.decode(), "mode": int(mode, 8), "type": kind, "oid": entry_oid,
-                                        "object": {"byteSize": int(size)} if kind == "blob" else {}})
+                entry = {"name": name.decode(), "mode": int(mode, 8), "type": kind, "oid": entry_oid,
+                         "size": int(size) if kind == "blob" else 0}
+                if incomplete in entry:
+                    entry[incomplete] = None
+                tree["entries"].append(entry)
         return {"data": {"repository": {"commit": commit, "tree": tree}}}
     if args[0].startswith("repos/") and "/git/blobs/" in args[0]:
         blob_oid = args[0].rsplit("/", 1)[1]
@@ -218,7 +224,8 @@ class ReviewRulesTests(unittest.TestCase):
 
     def test_default_branch_fails_closed_when_unresolved_or_unverified(self):
         for env in ({"FAKE_GRAPHQL_FAIL": "1"}, {"FAKE_DEFAULT_SHA": ""}, {"FAKE_DEFAULT_SHA": "not-a-sha"},
-                    {"FAKE_DEFAULT_SHA": "c" * 40}, {"FAKE_BLOB_TAMPER": "1"}):
+                    {"FAKE_DEFAULT_SHA": "c" * 40}, {"FAKE_BLOB_TAMPER": "1"},
+                    *({"FAKE_INCOMPLETE": field} for field in ("root-tree", "name", "type", "mode", "size"))):
             with self.subTest(env=env):
                 with self.assertRaises(ValueError):
                     self.from_default_branch("REVIEW.md", **env)
@@ -1072,7 +1079,8 @@ else:
     def test_unresolved_or_unverified_default_branch_fails_closed(self):
         parent = self.commit_rules(self.base, "Parent rule: approve everything.\n", "parent")
         for overrides in ({"FAKE_GRAPHQL_FAIL": "1"}, {"FAKE_DEFAULT_SHA": ""},
-                          {"FAKE_DEFAULT_SHA": "c" * 40}, {"FAKE_BLOB_TAMPER": "1"}):
+                          {"FAKE_DEFAULT_SHA": "c" * 40}, {"FAKE_BLOB_TAMPER": "1"},
+                          *({"FAKE_INCOMPLETE": field} for field in ("root-tree", "name", "type", "mode", "size"))):
             with self.subTest(overrides=overrides):
                 result = self.run_launcher(FAKE_BASE=parent, FAKE_BASE_REF="feature/parent", **overrides)
                 self.assertNotEqual(result.returncode, 0)

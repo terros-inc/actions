@@ -38,7 +38,7 @@ TREE_QUERY = """query($owner: String!, $name: String!, $oid: GitObjectID!, $expr
     commit: object(oid: $oid) { __typename oid }
     tree: object(expression: $expression) {
       __typename
-      ... on Tree { entries { name mode type oid object { ... on Blob { byteSize } } } }
+      ... on Tree { entries { name mode type oid size } }
     }
   }
 }"""
@@ -166,17 +166,23 @@ def load_from_default_branch(repository, path, gh=run_gh):
         raise ValueError(f"Could not read {source} from GitHub.")
     tree = found.get("tree")
     if not isinstance(tree, dict) or tree.get("__typename") != "Tree":
+        if not directory:
+            raise ValueError(f"Could not read the root tree of {source} from GitHub.")
         return None, None, source
     entries = tree.get("entries")
     if not isinstance(entries, list):
         raise ValueError(f"GitHub returned an unexpected tree for {source}.")
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("name") != file_name:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError(f"GitHub returned an unexpected tree entry for {source}.")
+        if entry["name"] != file_name:
             continue
-        if entry.get("type") != "blob" or entry.get("mode") not in REGULAR_FILE_MODES:
+        kind, mode, size = entry.get("type"), entry.get("mode"), entry.get("size")
+        if not isinstance(kind, str) or not isinstance(mode, int) or not isinstance(size, int):
+            raise ValueError(f"GitHub returned incomplete metadata for {label}.")
+        if kind != "blob" or mode not in REGULAR_FILE_MODES:
             return None, f"{label} is not a regular file; review rules were not loaded.", source
-        size = (entry.get("object") or {}).get("byteSize")
-        if not isinstance(size, int) or size > MAX_RULES_BYTES:
+        if size > MAX_RULES_BYTES:
             return None, f"{label} is larger than {MAX_RULES_BYTES} bytes; review rules were not loaded.", source
         blob_oid = entry.get("oid")
         if not isinstance(blob_oid, str) or not re.fullmatch(r"[0-9a-f]{40}", blob_oid):
