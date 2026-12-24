@@ -25,7 +25,11 @@ continue to gate merging.
 
 The action requires a successful Pi process and a completed final assistant turn
 with nonblank text and stop reason `stop` before validating and posting the
-review. Empty, incomplete, or failed output aborts publication. Failure diagnostics
+review. Empty, incomplete, or failed output aborts publication. The answer must
+hold exactly one JSON object with `event`, `body`, and `comments`; text around it
+is ignored. Otherwise the action runs Pi once more, before anything is posted,
+and fails if the second answer has no such object either. The object then has to
+pass the review checks. Failure diagnostics
 include process status, stderr byte count, and available completion or proxy
 metadata; raw Pi stderr and upstream response bodies are withheld from job logs.
 

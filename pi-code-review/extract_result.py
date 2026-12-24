@@ -78,13 +78,17 @@ def usage(events):
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "--usage":
-        try:
-            with open(sys.argv[2], encoding="utf-8", errors="replace") as events:
-                summary = usage(events)
-        except OSError:
-            summary = {}
-        Path(sys.argv[3]).write_text(json.dumps(summary), encoding="utf-8")
+    if len(sys.argv) >= 4 and sys.argv[1] == "--usage":
+        totals = {}
+        for events_path in sys.argv[2:-1]:
+            try:
+                with open(events_path, encoding="utf-8", errors="replace") as events:
+                    summary = usage(events)
+            except OSError:
+                summary = {}
+            for field, value in summary.items():
+                totals[field] = totals.get(field, 0) + value
+        Path(sys.argv[-1]).write_text(json.dumps(totals), encoding="utf-8")
         return
     events_path, stderr_path, status, output_path = sys.argv[1:]
     print(f"Pi process exit status={int(status)}; stderr bytes={Path(stderr_path).stat().st_size} "

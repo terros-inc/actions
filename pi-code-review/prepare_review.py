@@ -4,6 +4,8 @@
 import json
 import sys
 
+RESULT_FIELDS = {"event", "body", "comments"}
+
 
 def invalid(message):
     raise SystemExit(f"Invalid Pi review result: {message}")
@@ -17,8 +19,29 @@ def read_json(path):
         invalid(f"cannot read JSON from {path}: {error}")
 
 
+def find_result(text):
+    """Return the one review object in Pi's answer, ignoring the text around it."""
+    # strict=False accepts a raw line break inside a string, such as a multiline body.
+    decoder = json.JSONDecoder(strict=False)
+    found = []
+    start = text.find("{")
+    while start != -1:
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            end = start + 1
+        else:
+            if set(value) == RESULT_FIELDS:
+                found.append(value)
+        # Resuming after a decoded object keeps nested objects from counting.
+        start = text.find("{", end)
+    if len(found) != 1:
+        invalid(f"expected one JSON object with event, body, and comments; found {len(found)}")
+    return found[0]
+
+
 def prepare(result, pr, head_sha):
-    if not isinstance(result, dict) or set(result) != {"event", "body", "comments"}:
+    if not isinstance(result, dict) or set(result) != RESULT_FIELDS:
         invalid("expected event, body, and comments")
 
     event = result["event"]
@@ -96,7 +119,11 @@ def final_summary(payload, failures):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "--summary":
+    if len(sys.argv) == 4 and sys.argv[1] == "--extract":
+        with open(sys.argv[2], encoding="utf-8") as source:
+            payload = find_result(source.read())
+        destination = sys.argv[3]
+    elif len(sys.argv) == 5 and sys.argv[1] == "--summary":
         original = read_json(sys.argv[2])
         try:
             with open(sys.argv[3], encoding="utf-8") as source:
@@ -109,6 +136,6 @@ if __name__ == "__main__":
         payload = prepare(read_json(sys.argv[1]), read_json(sys.argv[2]), sys.argv[3])
         destination = sys.argv[4]
     else:
-        raise SystemExit("Usage: prepare_review.py RESULT PR_METADATA HEAD_SHA OUTPUT | --summary PAYLOAD FAILURES OUTPUT")
+        raise SystemExit("Usage: prepare_review.py RESULT PR_METADATA HEAD_SHA OUTPUT | --extract ANSWER OUTPUT | --summary PAYLOAD FAILURES OUTPUT")
     with open(destination, "w", encoding="utf-8") as output:
         json.dump(payload, output)

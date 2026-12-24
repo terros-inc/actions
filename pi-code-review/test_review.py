@@ -360,6 +360,43 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(list(destination.iterdir()), [])
 
 
+class AnswerTests(unittest.TestCase):
+    """Source: a finished review must not be lost because the answer is not bare
+    JSON. The answer forms are the ones that failed real review runs."""
+
+    REVIEW = {"event": "COMMENT", "body": "Checked the retry path.\nOne limit remains.", "comments": [
+        {"path": "src/main.py", "line": 1, "side": "RIGHT", "body": "[P2] Guard {name}"},
+    ]}
+
+    def test_one_review_object_is_used_and_the_text_around_it_is_ignored(self):
+        bare = json.dumps(self.REVIEW)
+        forms = {
+            "bare": bare,
+            "text before": "I checked {the callers}. Here is the review:\n" + bare,
+            "text after": bare + "\nLet me know if {anything} is unclear.",
+            "code fence": "```json\n" + json.dumps(self.REVIEW, indent=2) + "\n```",
+            "raw line break in a string": bare.replace("\\n", "\n"),
+            "unrelated object": 'The config is {"retries": 3}.\n' + bare,
+        }
+        for name, answer in forms.items():
+            with self.subTest(name):
+                self.assertEqual(prepare_review.find_result(answer), self.REVIEW)
+
+    def test_answers_without_exactly_one_review_object_are_refused(self):
+        bare = json.dumps(self.REVIEW)
+        forms = {
+            "no JSON": "The change looks correct to me.",
+            "cut off": bare[:-2],
+            "two reviews": bare + "\nor\n" + bare,
+            "missing field": json.dumps({"event": "APPROVE", "body": "Fine."}),
+            "extra field": json.dumps({**self.REVIEW, "summary": "Fine."}),
+            "review nested in another object": json.dumps({"review": self.REVIEW}),
+        }
+        for name, answer in forms.items():
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, "expected one JSON object"):
+                prepare_review.find_result(answer)
+
+
 class PayloadTests(unittest.TestCase):
     def setUp(self):
         self.pr = {"isDraft": False, "files": [{"path": "src/main.py"}]}
@@ -817,6 +854,12 @@ elif args[0] == 'run':
     context_dir = pathlib.Path(context.split(',')[1].removeprefix('source='))
     (capture / 'prompt.md').write_text((context_dir / 'prompt.md').read_text())
     (capture / 'request.txt').write_text((context_dir / 'request.txt').read_text())
+    runs = capture / 'runs'
+    run = int(runs.read_text()) + 1 if runs.exists() else 1
+    runs.write_text(str(run))
+    answer = os.environ['FAKE_RESULT']
+    if run > 1:
+        answer = os.environ.get('FAKE_RETRY_RESULT', answer)
     for name in ('checks.txt', 'comments.jsonl', 'reviews.jsonl', 'pr.json', 'diff.patch'):
         (capture / name).write_text((context_dir / name).read_text())
     (capture / 'linear-boundary.json').write_text(json.dumps({
@@ -840,7 +883,7 @@ elif args[0] == 'run':
         print(json.dumps({'type':'agent_end', 'willRetry':False, 'messages':[
             {'role':'assistant', 'stopReason':os.environ.get('FAKE_STOP_REASON','stop'),
              'usage':{'input':1200,'output':300,'cacheRead':0,'cacheWrite':0,'totalTokens':1500,'cost':{'total':0}},
-             'content':[{'type':'text','text':os.environ['FAKE_RESULT']}]}
+             'content':[{'type':'text','text':answer}]}
         ]}))
     raise SystemExit(int(os.environ.get('FAKE_EXIT','0')))
 else:
@@ -958,7 +1001,8 @@ else:
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Pi process exit status=0", result.stderr)
         self.assertIn("stopReason=stop; text characters=0", result.stderr)
-        self.assertNotIn("cannot read JSON", result.stderr)
+        self.assertNotIn("Invalid Pi review result", result.stderr)
+        self.assertEqual(self.container_runs(), 1)
         self.assertFalse((self.capture / "post-attempts.json").exists())
 
     def test_failed_pi_process_and_partial_output_cannot_post(self):
@@ -970,6 +1014,47 @@ else:
                 self.assertIn("Pi review failed", result.stderr)
                 self.assertNotIn("secret upstream response", result.stdout + result.stderr)
                 self.assertFalse((self.capture / "post-attempts.json").exists())
+
+    def container_runs(self):
+        return int((self.capture / "runs").read_text())
+
+    def test_review_wrapped_in_text_is_posted_without_asking_again(self):
+        review = {"event": "COMMENT", "body": "One limit remains.", "comments": []}
+        result = self.run_launcher(FAKE_RESULT=f"Here is the review:\n```json\n{json.dumps(review)}\n```")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.container_runs(), 1)
+        self.assertEqual(json.loads((self.capture / "posted.json").read_text()),
+                         {"commit_id": self.head, "event": "COMMENT", "body": "One limit remains."})
+
+    def test_unusable_answer_is_asked_for_once_more_before_posting(self):
+        for name, first in (("prose", "The change looks correct."),
+                            ("wrong fields", json.dumps({"verdict": "approve"}))):
+            with self.subTest(name):
+                for record in ("runs", "post-attempts.json"):
+                    (self.capture / record).unlink(missing_ok=True)
+                result = self.run_launcher(FAKE_RESULT=first, FAKE_RETRY_RESULT=self.three_findings())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.container_runs(), 2)
+                self.assertIn("Return only one JSON object", (self.capture / "request.txt").read_text())
+                attempts = json.loads((self.capture / "post-attempts.json").read_text())
+                self.assertEqual(len(attempts), 4)
+
+    def test_second_unusable_answer_fails_without_posting(self):
+        result = self.run_launcher(FAKE_RESULT="The change looks correct.")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.container_runs(), 2)
+        self.assertIn("no review was posted", result.stderr)
+        self.assertNotIn("The change looks correct.", result.stdout + result.stderr)
+        self.assertFalse((self.capture / "post-attempts.json").exists())
+
+    def test_second_answer_passes_the_same_review_checks(self):
+        outside = json.dumps({"event": "COMMENT", "body": "Reviewed.", "comments": [
+            {"path": "src/other.py", "line": 1, "side": "RIGHT", "body": "[P2] Elsewhere"},
+        ]})
+        result = self.run_launcher(FAKE_RESULT="Reviewing now.", FAKE_RETRY_RESULT=outside)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inline comment path is not in this PR", result.stderr)
+        self.assertFalse((self.capture / "post-attempts.json").exists())
 
     def test_missing_ci_permissions_still_posts_findings_and_summary(self):
         result = self.run_launcher(FAKE_CI_DENIED="1", FAKE_RESULT=self.three_findings())
@@ -1254,6 +1339,17 @@ else:
                                  ["linear-graphql.mjs", "run-pi.sh"])
                 args = json.loads((self.capture / "docker-args.json").read_text())
                 self.assertEqual(args[-2:], ["/bin/bash", "/review/action/run-pi.sh"])
+
+    def test_offline_replay_counts_the_tokens_of_both_runs(self):
+        output = self.root / "replay-output"
+        output.mkdir()
+        result = self.run_launcher(REVIEW_EVAL_MODE="1", REVIEW_OUTPUT_DIR=str(output),
+                                   REVIEW_BASE_SHA=self.base, FAKE_RESULT="Reviewing now.",
+                                   FAKE_RETRY_RESULT=self.environment["FAKE_RESULT"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        usage = json.loads((output / "usage.json").read_text())
+        # The stand-in container reports 1500 tokens in one turn per run.
+        self.assertEqual((usage["totalTokens"], usage["assistantTurns"]), (3000, 2))
 
     def test_offline_replay_uses_a_candidate_rules_file_or_none(self):
         candidate = self.root / "REVIEW.candidate.md"
